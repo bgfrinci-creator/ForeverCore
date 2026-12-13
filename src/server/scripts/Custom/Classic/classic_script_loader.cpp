@@ -236,6 +236,7 @@ void AddSC_classic_silverpine_forest();
 void AddSC_classic_searing_gorge();
 void AddSC_classic_loch_modan();
 void AddSC_classic_hinterlands();
+void AddSC_hyjal_winter_gift();
 
 void AddClassicScripts()
 {
@@ -457,4 +458,5 @@ void AddClassicScripts()
     AddSC_classic_searing_gorge();
     AddSC_classic_loch_modan();
     AddSC_classic_hinterlands();
+	AddSC_hyjal_winter_gift();
 }
