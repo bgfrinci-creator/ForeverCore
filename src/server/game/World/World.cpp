@@ -867,6 +867,8 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "SkillChance.SkinningSteps"sv, .DefaultValue = 75, .Index = CONFIG_SKILL_CHANCE_SKINNING_STEPS },
         { .Name = "SkillGain.Crafting"sv, .DefaultValue = 1, .Index = CONFIG_SKILL_GAIN_CRAFTING },
         { .Name = "SkillGain.Gathering"sv, .DefaultValue = 1, .Index = CONFIG_SKILL_GAIN_GATHERING },
+        { .Name = "SkillGain.Weapon"sv, .DefaultValue = 1, .Index = CONFIG_SKILL_GAIN_WEAPON },
+        { .Name = "SkillGain.Defense"sv, .DefaultValue = 1, .Index = CONFIG_SKILL_GAIN_DEFENSE },
         { .Name = "MaxOverspeedPings"sv, .DefaultValue = 2, .Index = CONFIG_MAX_OVERSPEED_PINGS },
         { .Name = "ClientCacheVersion"sv, .DefaultValue = 0, .Index = CONFIG_CLIENTCACHE_VERSION },
         { .Name = "DisableWaterBreath"sv, .DefaultValue = SEC_CONSOLE, .Index = CONFIG_DISABLE_BREATHING },
@@ -1027,7 +1029,7 @@ void World::LoadConfigSettings(bool reload)
         { .Name = "Pathfinding.RoadCostMounted"sv, .DefaultValue = 0.35f, .Index = CONFIG_PATHFINDING_ROAD_COST_MOUNTED },
         { .Name = "Pathfinding.SlopeCoefficient"sv, .DefaultValue = 0.0f, .Index = CONFIG_PATHFINDING_SLOPE_COEFFICIENT },
         { .Name = "Pathfinding.PetLiquidCost"sv, .DefaultValue = 2.5f, .Index = CONFIG_PATHFINDING_PET_LIQUID_COST },
-        // WoW Forever pet gear scaling — see Classic.PetGearScaling (master switch). Verified coefficients ship as
+        // WoW Forever pet gear scaling ? see Classic.PetGearScaling (master switch). Verified coefficients ship as
         // defaults; anything the community could not measure on official stays at a conservative value and is
         // marked UNVERIFIED so a better number lands as a conf edit, not a rebuild
         { .Name = "Classic.PetGearScaling.StaminaHealth"sv, .DefaultValue = 2.0f, .Index = CONFIG_CLASSIC_PET_SCALING_STAM_HEALTH, .Min = 0.0f, .Max = 10.0f },
@@ -1883,7 +1885,7 @@ bool World::SetInitialWorldSettings()
     // completed, the LoadMMapImpl hook would have seen only an empty
     // segment list. Walk every currently-loaded Map and retag now. At
     // first-boot this is typically a no-op (MapManager::Initialize
-    // happens later) — but the AlreadyLoaded branch of LoadMMapImpl
+    // happens later) ? but the AlreadyLoaded branch of LoadMMapImpl
     // catches the remaining cases.
     TerrainMgrDetail::ApplyHandcraftedRoadsToAllLoadedMaps();
 

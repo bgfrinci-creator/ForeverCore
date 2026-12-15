@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License along
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
-
+#include "HyjalAccountSettings.h"
 #include "WorldSession.h"
 #include "CellImpl.h"
 #include "Common.h"
@@ -172,6 +172,8 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
 
             for (std::vector<Player*>::const_iterator i = playersNear.begin(); i != playersNear.end(); ++i)
             {
+                // Hyjal: each looter's own gold rate (account setting on hyjal.gg)
+                uint64 goldShare = uint64(goldPerPlayer * HyjalAccountSettings::GoldFactor(*i));
                 uint64 goldMod = CalculatePct(goldPerPlayer, (*i)->GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_MONEY_GAIN, 1));
 
                 (*i)->ModifyMoney(goldPerPlayer + goldMod);
@@ -187,6 +189,7 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
         }
         else
         {
+            uint64 goldShare = uint64(loot->gold * HyjalAccountSettings::GoldFactor(player));   // Hyjal: the looter's gold rate
             uint64 goldMod = CalculatePct(loot->gold, player->GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_MONEY_GAIN, 1));
 
             player->ModifyMoney(loot->gold + goldMod);

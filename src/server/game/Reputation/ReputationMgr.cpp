@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "HyjalAccountSettings.h"
 #include "ReputationMgr.h"
 #include "CharacterPackets.h"
 #include "DatabaseEnv.h"
@@ -552,7 +553,7 @@ bool ReputationMgr::SetOneFactionReputation(FactionEntry const* factionEntry, in
         if (incremental || IsRenownReputation(factionEntry))
         {
             // int32 *= float cause one point loss?
-            standing = int32(floor((float)standing * sWorld->getRate(RATE_REPUTATION_GAIN) + 0.5f));
+            standing = int32(floor((float)standing * sWorld->getRate(RATE_REPUTATION_GAIN) * HyjalAccountSettings::ReputationFactor(_player) + 0.5f));
             standing += oldStanding;
         }
 

@@ -165,6 +165,7 @@
 #include <boost/dynamic_bitset.hpp>
 #include <G3D/g3dmath.h>
 #include <sstream>
+#include "HyjalAccountSettings.h"
 
 // corpse reclaim times
 #define DEATH_EXPIRE_STEP (5*MINUTE)
@@ -1006,7 +1007,7 @@ void Player::Update(uint32 p_time)
     // A moment with no fight and no victim puts the weapons away, as a player's client does.
     if (GetSession()->IsBot())
     {
-        // A fight cancels a show's hold on the sheath — post-combat resheath then works as before.
+        // A fight cancels a show's hold on the sheath ? post-combat resheath then works as before.
         if (IsInCombat() || GetVictim())
             m_botSheathHold = false;
         if (m_botSheathHold || GetSheath() == SHEATH_STATE_UNARMED || IsInCombat() || GetVictim() || !IsAlive())
@@ -2358,6 +2359,12 @@ void Player::GiveXP(uint32 xp, Unit* victim, float group_rate)
     if (victim && victim->GetTypeId() == TYPEID_UNIT && !victim->ToCreature()->hasLootRecipient())
         return;
 
+    // Hyjal: the XP rate the player chose for their account/character settings
+    float xpFactor = HyjalAccountSettings::XpFactor(this);
+    if (xpFactor <= 0.0f)
+        return;
+    xp = std::max<uint32>(1, uint32(xp * xpFactor));
+
     uint8 level = GetLevel();
 
     sScriptMgr->OnGivePlayerXP(this, xp, victim);
@@ -3373,9 +3380,9 @@ bool Player::AddSpell(uint32 spellId, bool active, bool learning, bool dependent
         {
             // A primary-profession slot must be consumed ONCE PER PROFESSION,
             // not once per spell. Modern (12.0) profession data ships MULTIPLE
-            // first-rank spells that all teach the SAME profession skill — e.g.
+            // first-rank spells that all teach the SAME profession skill ? e.g.
             // classic "Apprentice Skinning" (8613) and modern "Skinning"
-            // (205243) both grant skill 393 (Skinning) — and the skill-reward
+            // (205243) both grant skill 393 (Skinning) ? and the skill-reward
             // cascade auto-learns the modern one when the character has the
             // profession. The old "decrement per first-rank spell" logic then
             // counted one profession twice, exhausting the 2-slot cap (bots
@@ -3475,7 +3482,7 @@ bool Player::AddSpell(uint32 spellId, bool active, bool learning, bool dependent
                     // but SetSkill writes value=0 max=0, leaving the player
                     // unable to use the profession. Fall back to the classic
                     // apprentice/journeyman/expert/artisan/master/grand-master
-                    // tier caps (75/150/225/300/375/450) — same tiering
+                    // tier caps (75/150/225/300/375/450) ? same tiering
                     // BotSetupPipeline::DoLearnProfessions uses for L10+ bots
                     // (verified working for 1351+ bots). Pinning value=1
                     // matches an in-game "Learn Apprentice X" UX where the
@@ -6130,7 +6137,7 @@ bool Player::UpdateCraftSkill(SpellInfo const* spellInfo, bool skillLineIsSkillu
                     LearnSpell(discoveredSpell, false);
             }
 
-            uint32 craft_skill_gain = _spell_idx->second->NumSkillUps * sWorld->getIntConfig(CONFIG_SKILL_GAIN_CRAFTING);
+            uint32 craft_skill_gain = _spell_idx->second->NumSkillUps * HyjalAccountSettings::SkillGain(this, HyjalAccountSettings::Skill::Crafting, sWorld->getIntConfig(CONFIG_SKILL_GAIN_CRAFTING));
 
             return UpdateSkillPro(skillupSkill, SkillGainChance(SkillValue,
                 _spell_idx->second->TrivialSkillLineRankHigh,
@@ -6151,7 +6158,7 @@ bool Player::UpdateGatherSkill(uint32 skillId, uint32 skillValue, uint32 redLeve
     if (!skillEntry)
         return false;
 
-    uint32 gatheringSkillGain = sWorld->getIntConfig(CONFIG_SKILL_GAIN_GATHERING);
+    uint32 gatheringSkillGain = HyjalAccountSettings::SkillGain(this, HyjalAccountSettings::Skill::Gathering, sWorld->getIntConfig(CONFIG_SKILL_GAIN_GATHERING));
 
     // Classic 1.60 (vanilla, VMaNGOS UpdateGatherSkill): yellow 25, green 50, gray 100 points above the required skill
     // (retail 30 / 60 / 90)
@@ -6224,7 +6231,7 @@ bool Player::UpdateFishingSkill(int32 expansion)
     // Classic 1.60 (vanilla, VMaNGOS UpdateFishingSkill): called on a catch only; 100% below 75 skill, then 2500 / (skill - 50)%
     // (the retail GetFishingStepsNeededToLevelUp above is not used)
     int32 chance = skillValue < 75 ? 100 : int32(2500 / (skillValue - 50));
-    uint32 gatheringSkillGain = sWorld->getIntConfig(CONFIG_SKILL_GAIN_GATHERING);
+    uint32 gatheringSkillGain = HyjalAccountSettings::SkillGain(this, HyjalAccountSettings::Skill::Gathering, sWorld->getIntConfig(CONFIG_SKILL_GAIN_GATHERING));
     return UpdateSkillPro(fishingSkill, chance * 10, gatheringSkillGain);
 }
 
@@ -6288,12 +6295,12 @@ void Player::UpdateWeaponSkill(WeaponAttackType attType)
     else if (attType != BASE_ATTACK)
         return;
 
-    UpdateSkillPro(skill, 1000, 1);
+    UpdateSkillPro(skill, 1000, HyjalAccountSettings::SkillGain(this, HyjalAccountSettings::Skill::Weapon, sWorld->getIntConfig(CONFIG_SKILL_GAIN_WEAPON)));
 }
 
 void Player::UpdateDefenseSkill()
 {
-    if (UpdateSkillPro(SKILL_DEFENSE, 1000, 1))
+    if (UpdateSkillPro(SKILL_DEFENSE, 1000, HyjalAccountSettings::SkillGain(this, HyjalAccountSettings::Skill::Defense, sWorld->getIntConfig(CONFIG_SKILL_GAIN_DEFENSE))))
     {
         UpdateDodgePercentage();
         UpdateParryPercentage();
@@ -7068,15 +7075,15 @@ void Player::SendMessageToSet(WorldPacket const* data, Player const* skipped_rcv
 void Player::SendDirectMessage(WorldPacket const* data) const
 {
     // Null-session guard. A Player can sit briefly in its map's grid
-    // *after* its WorldSession has been torn down — the logout flow
+    // *after* its WorldSession has been torn down ? the logout flow
     // detaches the session and queues the Player for grid removal, but
     // the next world tick may still visit this Player via packet
     // broadcasts (MessageDistDeliverer iterating a creature spell's
     // visibility range), and this code dereferenced m_session
     // unconditionally. Crash signature observed under V2 bot session
     // churn: ACCESS_VIOLATION at this line, RAX=0, called from
-    // Spell::SendSpellStart → SendMessageToSetInRange → ... visiting a
-    // logging-out Player. Drop the packet silently — the player won't
+    // Spell::SendSpellStart ? SendMessageToSetInRange ? ... visiting a
+    // logging-out Player. Drop the packet silently ? the player won't
     // see the spell visual, which is the correct outcome since they're
     // already gone.
     if (!m_session)
@@ -16710,7 +16717,9 @@ void Player::IncompleteQuest(uint32 quest_id)
 
 uint32 Player::GetQuestMoneyReward(Quest const* quest) const
 {
-    return quest->MoneyValue(this) * sWorld->getRate(RATE_MONEY_QUEST);
+    // Hyjal 2026-11-15: the player's gold rate (hyjal.gg / .hyjal) is applied here, so the quest window shows what is paid
+    // (it showed the 5x amount while 1x was paid)
+    return uint32(quest->MoneyValue(this) * sWorld->getRate(RATE_MONEY_QUEST) * HyjalAccountSettings::GoldFactor(this));
 }
 
 uint32 Player::GetQuestXPReward(Quest const* quest)
@@ -16974,11 +16983,15 @@ void Player::RewardQuest(Quest const* quest, LootItemType rewardType, uint32 rew
 
     int32 moneyRew = 0;
     if (!IsMaxLevel())
+    {
+        if (HyjalAccountSettings::LoneWolf(this))
+            XP = uint32(XP * sWorld->getRate(RATE_XP_KILL) / std::max(0.01f, sWorld->getRate(RATE_XP_QUEST)));
         GiveXP(XP, nullptr);
+    }
     else
-        moneyRew = int32(quest->GetRewMoneyMaxLevel() * sWorld->getRate(RATE_DROP_MONEY));
+        moneyRew = int32(quest->GetRewMoneyMaxLevel() * sWorld->getRate(RATE_DROP_MONEY) * HyjalAccountSettings::GoldFactor(this));
 
-    moneyRew += GetQuestMoneyReward(quest);
+    moneyRew += GetQuestMoneyReward(quest);   // Hyjal: already at the player's gold rate
     // Classic 1.60: vanilla quests that cost money. Not charged twice when the quest also has a money objective.
     if (uint64 classicCost = quest->GetClassicRequiredMoney(); classicCost > objectiveMoneyPaid)
         moneyRew -= int32(classicCost - objectiveMoneyPaid);
@@ -17047,7 +17060,7 @@ void Player::RewardQuest(Quest const* quest, LootItemType rewardType, uint32 rew
     }
 
     if (quest->GetZoneOrSort() > 0)
-        UpdateCriteria(CriteriaType::CompleteQuestsInZone, quest->GetQuestId());
+    UpdateCriteria(CriteriaType::CompleteQuestsInZone, quest->GetQuestId());
     UpdateCriteria(CriteriaType::CompleteQuestsCount);
     UpdateCriteria(CriteriaType::CompleteQuest, quest->GetQuestId());
     UpdateCriteria(CriteriaType::CompleteAnyReplayQuest, 1);
@@ -19144,7 +19157,7 @@ void Player::SendQuestReward(Quest const* quest, Creature const* questGiver, uin
     else // At max level, increase gold reward
     {
         xp = 0;
-        moneyReward = uint32(GetQuestMoneyReward(quest) + int32(quest->GetRewMoneyMaxLevel() * sWorld->getRate(RATE_DROP_MONEY)));
+        moneyReward = uint32(GetQuestMoneyReward(quest) + int32(quest->GetRewMoneyMaxLevel() * sWorld->getRate(RATE_DROP_MONEY) * HyjalAccountSettings::GoldFactor(this)));
     }
 
     SendForceSpawnTrackingUpdate(questId);
@@ -19220,7 +19233,7 @@ void Player::SendQuestConfirmAccept(Quest const* quest, Player* receiver) const
     packet.QuestTitle = quest->GetLogTitle();
     uint32 questID = quest->GetQuestId();
 
-    if (!receiver->GetSession()) return;   // logging-out — drop quest-share confirm
+    if (!receiver->GetSession()) return;   // logging-out ? drop quest-share confirm
     LocaleConstant localeConstant = receiver->GetSession()->GetSessionDbLocaleIndex();
     if (localeConstant != LOCALE_enUS)
         if (QuestTemplateLocale const* questTemplateLocale = sObjectMgr->GetQuestLocale(questID))
@@ -24400,7 +24413,7 @@ void Player::Whisper(uint32 textId, Player* target, bool /*isBossWhisper = false
         return;
     }
 
-    if (!target->GetSession()) return;   // logging-out target — drop the whisper
+    if (!target->GetSession()) return;   // logging-out target ? drop the whisper
     LocaleConstant locale = target->GetSession()->GetSessionDbLocaleIndex();
     WorldPackets::Chat::Chat packet;
     packet.Initialize(CHAT_MSG_WHISPER, LANG_UNIVERSAL, this, target, DB2Manager::GetBroadcastTextValue(bct, locale, GetGender()));
@@ -28152,11 +28165,11 @@ bool Player::IsSpellFitByClassAndRace(uint32 spell_id, uint32 learnSpellDepth /*
             // for the classic primary-profession skill lines (165 LW, 164
             // BS, 186 Mining, 182 Herbalism, 393 Skinning, etc.) while the
             // spells (2108 Apprentice LW, 2018 Apprentice BS, ...) still
-            // exist and function via direct SetSkill — that's how
+            // exist and function via direct SetSkill ? that's how
             // BotSetupPipeline::DoLearnProfessions grants LW to 1351+ L10+
             // bots. Without this fallback, trainer learn rejects every
             // classic foundation profession spell for every race/class
-            // (manual play "click yes → nothing happens"), even though the
+            // (manual play "click yes ? nothing happens"), even though the
             // race/class masks on the SkillLineAbility itself pass. Allow
             // primary profession spells through when race+class masks
             // pass and only rcInfo is missing.

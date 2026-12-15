@@ -278,18 +278,22 @@ namespace
 // gathering finds) drop more often; set by Loot::FillLoot while it fills gathering / skinning loot for a player with the perk
 thread_local float ClassicScarceMaterialChanceMod = 1.0f;
 
+// Hyjal game settings (SetHyjalLootMods): a player's share of the server drop rate and of the gathering amounts
+thread_local float HyjalLootRateMod = 1.0f;
+thread_local float HyjalLootAmountMod = 1.0f;
+
 bool IsClassicScarceMaterial(uint32 itemId)
 {
     switch (itemId)
     {
-        case 249391:    // Pyrite (ore)
-        case 249399:    // Frilled Lichen (herbs)
-        case 249427:    // Pristine Leather (skinning)
-        case 268415:    // Commonplace Herb Seeds
-        case 268418:    // Scarce Herb Seeds
-            return true;
-        default:
-            return false;
+    case 249391:    // Pyrite (ore)
+    case 249399:    // Frilled Lichen (herbs)
+    case 249427:    // Pristine Leather (skinning)
+    case 268415:    // Commonplace Herb Seeds
+    case 268418:    // Scarce Herb Seeds
+        return true;
+    default:
+        return false;
     }
 }
 }
@@ -299,6 +303,17 @@ void SetClassicScarceMaterialChanceMod(float mod)
     ClassicScarceMaterialChanceMod = mod;
 }
 
+void SetHyjalLootMods(float rateMod, float amountMod)
+{
+    HyjalLootRateMod = rateMod;
+    HyjalLootAmountMod = amountMod;
+}
+
+float GetHyjalLootAmountMod()
+{
+    return HyjalLootAmountMod;
+}
+
 bool LootStoreItem::Roll(bool rate) const
 {
     if (chance >= 100.0f)
@@ -306,30 +321,30 @@ bool LootStoreItem::Roll(bool rate) const
 
     switch (type)
     {
-        case Type::Item:
-        {
-            ItemTemplate const* pProto = sObjectMgr->GetItemTemplate(itemid);
+    case Type::Item:
+    {
+        ItemTemplate const* pProto = sObjectMgr->GetItemTemplate(itemid);
 
-            float qualityModifier = pProto && rate && QualityToRate[pProto->GetQuality()] != MAX_RATES ? sWorld->getRate(QualityToRate[pProto->GetQuality()]) : 1.0f;
+        float qualityModifier = pProto && rate && QualityToRate[pProto->GetQuality()] != MAX_RATES ? sWorld->getRate(QualityToRate[pProto->GetQuality()]) * HyjalLootRateMod : 1.0f;
 
-            float scarceModifier = ClassicScarceMaterialChanceMod != 1.0f && IsClassicScarceMaterial(itemid) ? ClassicScarceMaterialChanceMod : 1.0f;
+        float scarceModifier = ClassicScarceMaterialChanceMod != 1.0f && IsClassicScarceMaterial(itemid) ? ClassicScarceMaterialChanceMod : 1.0f;
 
-            return roll_chance(chance * qualityModifier * scarceModifier);
-        }
-        case Type::Reference:
-            return roll_chance(chance * (rate ? sWorld->getRate(RATE_DROP_ITEM_REFERENCED) : 1.0f));
-        case Type::Currency:
-        {
-            CurrencyTypesEntry const* currency = sCurrencyTypesStore.AssertEntry(itemid);
+        return roll_chance(chance * qualityModifier * scarceModifier);
+    }
+    case Type::Reference:
+        return roll_chance(chance * (rate ? sWorld->getRate(RATE_DROP_ITEM_REFERENCED) * HyjalLootRateMod : 1.0f));
+    case Type::Currency:
+    {
+        CurrencyTypesEntry const* currency = sCurrencyTypesStore.AssertEntry(itemid);
 
-            float qualityModifier = currency && rate && QualityToRate[currency->Quality] != MAX_RATES ? sWorld->getRate(QualityToRate[currency->Quality]) : 1.0f;
+        float qualityModifier = currency && rate && QualityToRate[currency->Quality] != MAX_RATES ? sWorld->getRate(QualityToRate[currency->Quality]) : 1.0f;
 
-            return roll_chance(chance * qualityModifier);
-        }
-        case Type::TrackingQuest:
-            return roll_chance(chance);
-        default:
-            break;
+        return roll_chance(chance * qualityModifier);
+    }
+    case Type::TrackingQuest:
+        return roll_chance(chance);
+    default:
+        break;
     }
 
     return false;

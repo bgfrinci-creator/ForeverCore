@@ -17,7 +17,6 @@
  * Off unless Hyjal.WinterGift.Enable = 1 (DEV only for now).
  */
 #include "Chat.h"
-#include "GlobalTranslate.h"
 #include "WorldSession.h"
 #include "ChatCommand.h"
 #include "Containers.h"
@@ -84,6 +83,26 @@ namespace HyjalWinterGift
         std::unordered_map<uint32, std::vector<Position>> seeds;   // zone -> creature positions inside its box
     };
 
+    size_t LangIndex(Player* player)
+    {
+        if (!player || !player->GetSession())
+            return 0;
+        switch (player->GetSession()->GetSessionDbcLocale())
+        {
+        case LOCALE_esES:
+        case LOCALE_esMX:
+            return 1;
+        case LOCALE_frFR:
+            return 2;
+        case LOCALE_deDE:
+            return 3;
+        case LOCALE_ptBR:
+            return 4;
+        default:
+            return 0;
+        }
+    }
+
     State& S() { static State s; return s; }
 
     bool Enabled() { return sConfigMgr->GetBoolDefault("Hyjal.WinterGift.Enable", false); }
@@ -142,25 +161,25 @@ namespace HyjalWinterGift
     char const* const GiftNews[3][5] =
     {
         {
-            "|cffff2020[Winter Veil]|r A Hyjal Winter Veil Gift has appeared somewhere in |cff00ff00{zone}|r! The first to find and open it wins Greatfather Winter's Twinkling Band, gold and more!",
-            "|cffff2020[Festival de Invierno]|r ¡Un Regalo del Festival de Invierno de Hyjal ha aparecido en algún lugar de |cff00ff00{zone}|r! ¡El primero en encontrarlo y abrirlo gana Greatfather Winter's Twinkling Band, oro y más!",
-            "|cffff2020[Voile d'hiver]|r Un cadeau du Voile d'hiver de Hyjal est apparu quelque part en |cff00ff00{zone}|r ! Le premier à le trouver et l'ouvrir gagne Greatfather Winter's Twinkling Band, de l'or et plus encore !",
-            "|cffff2020[Winterhauch]|r Ein Hyjal-Winterhauchgeschenk ist irgendwo in |cff00ff00{zone}|r aufgetaucht! Wer es zuerst findet und öffnet, gewinnt Greatfather Winter's Twinkling Band, Gold und mehr!",
-            "|cffff2020[Véu de Inverno]|r Um Presente do Véu de Inverno de Hyjal apareceu em algum lugar de |cff00ff00{zone}|r! O primeiro a encontrá-lo e abri-lo ganha Greatfather Winter's Twinkling Band, ouro e mais!",
+            "|cffff2020[Winter Veil]|r A Hakkar Winter Veil Gift has appeared somewhere in |cff00ff00{zone}|r! The first to find and open it wins Greatfather Winter's Twinkling Band, gold and more!",
+            "|cffff2020[Festival de Invierno]|r ?Un Regalo del Festival de Invierno de Hakkar ha aparecido en alg?n lugar de |cff00ff00{zone}|r! ?El primero en encontrarlo y abrirlo gana Greatfather Winter's Twinkling Band, oro y m?s!",
+            "|cffff2020[Voile d'hiver]|r Un cadeau du Voile d'hiver de Hakkar est apparu quelque part en |cff00ff00{zone}|r ! Le premier ? le trouver et l'ouvrir gagne Greatfather Winter's Twinkling Band, de l'or et plus encore !",
+            "|cffff2020[Winterhauch]|r Ein Hakkar-Winterhauchgeschenk ist irgendwo in |cff00ff00{zone}|r aufgetaucht! Wer es zuerst findet und ?ffnet, gewinnt Greatfather Winter's Twinkling Band, Gold und mehr!",
+            "|cffff2020[V?u de Inverno]|r Um Presente do V?u de Inverno de Hakkar apareceu em algum lugar de |cff00ff00{zone}|r! O primeiro a encontr?-lo e abri-lo ganha Greatfather Winter's Twinkling Band, ouro e mais!",
         },
         {
-            "|cffff2020[Winter Veil]|r Nobody has opened the Hyjal Winter Veil Gift yet, so it has been relocated somewhere else in |cff00ff00{zone}|r! First to open it wins Greatfather Winter's Twinkling Band!",
-            "|cffff2020[Festival de Invierno]|r Nadie ha abierto aún el Regalo del Festival de Invierno de Hyjal, ¡así que se ha movido a otro lugar de |cff00ff00{zone}|r! ¡El primero en abrirlo gana Greatfather Winter's Twinkling Band!",
-            "|cffff2020[Voile d'hiver]|r Personne n'a encore ouvert le cadeau du Voile d'hiver de Hyjal, il a donc été déplacé ailleurs en |cff00ff00{zone}|r ! Le premier à l'ouvrir gagne Greatfather Winter's Twinkling Band !",
-            "|cffff2020[Winterhauch]|r Noch niemand hat das Hyjal-Winterhauchgeschenk geöffnet, also wurde es an einen anderen Ort in |cff00ff00{zone}|r verlegt! Wer es zuerst öffnet, gewinnt Greatfather Winter's Twinkling Band!",
-            "|cffff2020[Véu de Inverno]|r Ninguém abriu o Presente do Véu de Inverno de Hyjal ainda, então ele foi levado para outro lugar de |cff00ff00{zone}|r! O primeiro a abri-lo ganha Greatfather Winter's Twinkling Band!",
+            "|cffff2020[Winter Veil]|r Nobody has opened the Hakkar Winter Veil Gift yet, so it has been relocated somewhere else in |cff00ff00{zone}|r! First to open it wins Greatfather Winter's Twinkling Band!",
+            "|cffff2020[Festival de Invierno]|r Nadie ha abierto a?n el Regalo del Festival de Invierno de Hakkar, ?as? que se ha movido a otro lugar de |cff00ff00{zone}|r! ?El primero en abrirlo gana Greatfather Winter's Twinkling Band!",
+            "|cffff2020[Voile d'hiver]|r Personne n'a encore ouvert le cadeau du Voile d'hiver de Hakkar, il a donc ?t? d?plac? ailleurs en |cff00ff00{zone}|r ! Le premier ? l'ouvrir gagne Greatfather Winter's Twinkling Band !",
+            "|cffff2020[Winterhauch]|r Noch niemand hat das Hakkar-Winterhauchgeschenk ge?ffnet, also wurde es an einen anderen Ort in |cff00ff00{zone}|r verlegt! Wer es zuerst ?ffnet, gewinnt Greatfather Winter's Twinkling Band!",
+            "|cffff2020[V?u de Inverno]|r Ningu?m abriu o Presente do V?u de Inverno de Hakkar ainda, ent?o ele foi levado para outro lugar de |cff00ff00{zone}|r! O primeiro a abri-lo ganha Greatfather Winter's Twinkling Band!",
         },
         {
-            "|cffff2020[Winter Veil]|r |cffffd100{name}|r found the Hyjal Winter Veil Gift in |cff00ff00{zone}|r and won Greatfather Winter's Twinkling Band! The next gift appears in {hours} hours.",
-            "|cffff2020[Festival de Invierno]|r ¡|cffffd100{name}|r encontró el Regalo del Festival de Invierno de Hyjal en |cff00ff00{zone}|r y ganó Greatfather Winter's Twinkling Band! El próximo regalo aparece en {hours} horas.",
-            "|cffff2020[Voile d'hiver]|r |cffffd100{name}|r a trouvé le cadeau du Voile d'hiver de Hyjal en |cff00ff00{zone}|r et a gagné Greatfather Winter's Twinkling Band ! Le prochain cadeau apparaît dans {hours} heures.",
-            "|cffff2020[Winterhauch]|r |cffffd100{name}|r hat das Hyjal-Winterhauchgeschenk in |cff00ff00{zone}|r gefunden und Greatfather Winter's Twinkling Band gewonnen! Das nächste Geschenk erscheint in {hours} Stunden.",
-            "|cffff2020[Véu de Inverno]|r |cffffd100{name}|r encontrou o Presente do Véu de Inverno de Hyjal em |cff00ff00{zone}|r e ganhou Greatfather Winter's Twinkling Band! O próximo presente aparece em {hours} horas.",
+            "|cffff2020[Winter Veil]|r |cffffd100{name}|r found the Hakkar Winter Veil Gift in |cff00ff00{zone}|r and won Greatfather Winter's Twinkling Band! The next gift appears in {hours} hours.",
+            "|cffff2020[Festival de Invierno]|r ?|cffffd100{name}|r encontr? el Regalo del Festival de Invierno de Hakkar en |cff00ff00{zone}|r y gan? Greatfather Winter's Twinkling Band! El pr?ximo regalo aparece en {hours} horas.",
+            "|cffff2020[Voile d'hiver]|r |cffffd100{name}|r a trouv? le cadeau du Voile d'hiver de Hakkar en |cff00ff00{zone}|r et a gagn? Greatfather Winter's Twinkling Band ! Le prochain cadeau appara?t dans {hours} heures.",
+            "|cffff2020[Winterhauch]|r |cffffd100{name}|r hat das Hakkar-Winterhauchgeschenk in |cff00ff00{zone}|r gefunden und Greatfather Winter's Twinkling Band gewonnen! Das n?chste Geschenk erscheint in {hours} Stunden.",
+            "|cffff2020[V?u de Inverno]|r |cffffd100{name}|r encontrou o Presente do V?u de Inverno de Hakkar em |cff00ff00{zone}|r e ganhou Greatfather Winter's Twinkling Band! O pr?ximo presente aparece em {hours} horas.",
         },
     };
 
@@ -176,7 +195,7 @@ namespace HyjalWinterGift
                 if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(zone->id))
                     if (char const* local = area->AreaName[session->GetSessionDbcLocale()]; local && *local)
                         zoneName = local;
-            std::string text = GiftNews[kind][GlobalTranslate::LanguageOf(player)];
+            std::string text = GiftNews[kind][LangIndex(player)];
             for (auto [key, value] : { std::pair<std::string, std::string>{ "{zone}", zoneName }, { "{name}", name }, { "{hours}", std::to_string(hours) } })
                 for (size_t at = text.find(key); at != std::string::npos; at = text.find(key, at + value.size()))
                     text.replace(at, key.size(), value);
@@ -221,7 +240,7 @@ namespace HyjalWinterGift
 
         if (!s.nextSpawn)
             s.nextSpawn = NextSlot(GameTime::GetGameTime());   // first gift at the next slot on the clock
-        TC_LOG_INFO("server.loading", "Hyjal winter gift: gift #{} active={} next spawn in {}s, {} bad spots", s.giftNo, s.active,
+        TC_LOG_INFO("server.loading", "Hakkar winter gift: gift #{} active={} next spawn in {}s, {} bad spots", s.giftNo, s.active,
             int64(s.nextSpawn - GameTime::GetGameTime()), s.bad.size());
     }
 
@@ -483,7 +502,7 @@ namespace HyjalWinterGift
             SaveState(s);
             LogEvent(s, relocate ? "relocated" : "spawned");
             AnnounceNews(relocate ? 1 : 0, zone);
-            TC_LOG_INFO("misc", "Hyjal winter gift #{} {} in zone {} at map {} {:.1f} {:.1f} {:.1f}", s.giftNo, relocate ? "relocated" : "spawned",
+            TC_LOG_INFO("misc", "Hakkar winter gift #{} {} in zone {} at map {} {:.1f} {:.1f} {:.1f}", s.giftNo, relocate ? "relocated" : "spawned",
                 zone->id, spot.map, spot.x, spot.y, spot.z);
             return true;
         }
@@ -616,7 +635,7 @@ namespace HyjalWinterGift
         LogEvent(s, "collected", player);
         Zone const* zone = FindZone(s.spot.zone);
         AnnounceNews(2, zone, player->GetName(), std::max<int64>(0, int64(s.nextSpawn - GameTime::GetGameTime()) / 3600));
-        TC_LOG_INFO("misc", "Hyjal winter gift #{} ring taken by {} ({})", s.giftNo, player->GetName(), player->GetGUID().ToString());
+        TC_LOG_INFO("misc", "Hakkar winter gift #{} ring taken by {} ({})", s.giftNo, player->GetName(), player->GetGUID().ToString());
     }
 }
 

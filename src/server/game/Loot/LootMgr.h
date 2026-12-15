@@ -170,6 +170,10 @@ TC_GAME_API extern LootStore LootTemplates_Reference;
 TC_GAME_API extern LootStore LootTemplates_Skinning;
 
 TC_GAME_API void SetClassicScarceMaterialChanceMod(float mod);  // Classic 1.60 Legacy perk Bountiful Harvest
+// Hyjal game settings, set by Loot::FillLoot while it fills one loot: the item drop rate share (creature loot, the group
+// leader's setting) and the amount share (ore, herbs, skinning)
+TC_GAME_API void SetHyjalLootMods(float rateMod, float amountMod);
+TC_GAME_API float GetHyjalLootAmountMod();
 TC_GAME_API extern LootStore LootTemplates_Disenchant;
 TC_GAME_API extern LootStore LootTemplates_Prospecting;
 TC_GAME_API extern LootStore LootTemplates_Spell;

@@ -237,6 +237,7 @@ void AddSC_classic_searing_gorge();
 void AddSC_classic_loch_modan();
 void AddSC_classic_hinterlands();
 void AddSC_hyjal_winter_gift();
+void AddSC_hyjal_account_settings();
 
 void AddClassicScripts()
 {
@@ -459,4 +460,5 @@ void AddClassicScripts()
     AddSC_classic_loch_modan();
     AddSC_classic_hinterlands();
 	AddSC_hyjal_winter_gift();
+	AddSC_hyjal_account_settings();
 }

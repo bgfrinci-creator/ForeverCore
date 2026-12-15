@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "HyjalAccountSettings.h"
 #include "RestMgr.h"
 #include "GameTime.h"
 #include "Log.h"
@@ -91,6 +92,9 @@ void RestMgr::AddRestBonus(RestTypes restType, float restBonus)
     // Don't add extra rest bonus to max level players. Note: Might need different condition in next expansion for honor XP (PLAYER_LEVEL_MIN_HONOR perhaps).
     if (_player->GetLevel() >= sWorld->getIntConfig(CONFIG_MAX_PLAYER_LEVEL))
         restBonus = 0;
+
+    if (restType == REST_TYPE_XP && restBonus > 0.0f)
+        restBonus *= HyjalAccountSettings::RestedFactor(_player);
 
     float totalRestBonus = GetRestBonus(restType) + restBonus;
     SetRestBonus(restType, totalRestBonus);

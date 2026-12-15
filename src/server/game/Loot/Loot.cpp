@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "HyjalAccountSettings.h"
 #include "Loot.h"
 #include "Creature.h"
 #include "DB2Stores.h"
@@ -1002,9 +1003,30 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
             scarceMod = 1.0f + pct / 100.0f;
     SetClassicScarceMaterialChanceMod(scarceMod);
 
-    tab->Process(*this, store.IsRatesAllowed(), lootMode, 0);    // Processing is done there, callback via Loot::AddItem()
+    // Hyjal game settings: creature loot uses the item drop rate the player (in a group: its leader) chose on hyjal.gg,
+    // gathering and skinning the amount rate the gatherer chose
+    bool const creatureLoot = &store == &LootTemplates_Creature || &store == &LootTemplates_Pickpocketing;
+    bool const gatheringLoot = &store == &LootTemplates_Gameobject || &store == &LootTemplates_Skinning;
+    SetHyjalLootMods(creatureLoot ? HyjalAccountSettings::LootFactor(lootOwner) : 1.0f, gatheringLoot ? HyjalAccountSettings::YieldFactor(lootOwner) : 1.0f);
+
+    // Hyjal: a dungeon boss (StringId hyjal_boss) drops as if it was killed once per step of the drop rate (3x rate: three
+    // unscaled rolls of its table) instead of rolling once with higher chances, which grouped boss loot ignores
+    uint32 bossRolls = 0;
+    if (creatureLoot && _owner.IsCreatureOrVehicle())
+        if (Creature const* boss = ObjectAccessor::GetCreature(*lootOwner, _owner); boss && boss->HasStringId("hyjal_boss"))
+            bossRolls = uint32(std::max(1.0f, std::round(sWorld->getRate(RATE_DROP_ITEM_NORMAL) * HyjalAccountSettings::LootFactor(lootOwner))));
+
+    if (bossRolls)
+    {
+        SetHyjalLootMods(1.0f, 1.0f);
+        for (uint32 roll = 0; roll < bossRolls; ++roll)
+            tab->Process(*this, false, lootMode, 0);
+    }
+    else
+        tab->Process(*this, store.IsRatesAllowed(), lootMode, 0);    // Processing is done there, callback via Loot::AddItem()
 
     SetClassicScarceMaterialChanceMod(1.0f);
+    SetHyjalLootMods(1.0f, 1.0f);
 
     // Setting access rights for group loot case
     Group const* group = lootOwner->GetGroup();
@@ -1033,15 +1055,15 @@ bool Loot::FillLoot(uint32 lootId, LootStore const& store, Player* lootOwner, bo
                 {
                     switch (_lootMethod)
                     {
-                        case MASTER_LOOT:
-                        case GROUP_LOOT:
-                        case NEED_BEFORE_GREED:
-                        {
-                            item.is_blocked = true;
-                            break;
-                        }
-                        default:
-                            break;
+                    case MASTER_LOOT:
+                    case GROUP_LOOT:
+                    case NEED_BEFORE_GREED:
+                    {
+                        item.is_blocked = true;
+                        break;
+                    }
+                    default:
+                        break;
                     }
                 }
             }
@@ -1084,46 +1106,48 @@ void Loot::AddItem(LootStoreItem const& item)
 {
     switch (item.type)
     {
-        case LootStoreItem::Type::Item:
-        {
-            ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.itemid);
-            if (!proto)
-                return;
+    case LootStoreItem::Type::Item:
+    {
+        ItemTemplate const* proto = sObjectMgr->GetItemTemplate(item.itemid);
+        if (!proto)
+            return;
 
-            uint32 count = urand(item.mincount, item.maxcount);
-            uint32 stacks = count / proto->GetMaxStackSize() + ((count % proto->GetMaxStackSize()) ? 1 : 0);
+        uint32 count = urand(item.mincount, item.maxcount);
+        if (float amountMod = GetHyjalLootAmountMod(); amountMod < 1.0f && count > 1)   // Hyjal: the gatherer's amount rate
+            count = std::max<uint32>(1, uint32(std::lround(count * amountMod)));
+        uint32 stacks = count / proto->GetMaxStackSize() + ((count % proto->GetMaxStackSize()) ? 1 : 0);
 
-            for (uint32 i = 0; i < stacks && items.size() < MAX_NR_LOOT_ITEMS; ++i)
-            {
-                LootItem generatedLoot(item);
-                generatedLoot.context = _itemContext;
-                generatedLoot.count = std::min(count, proto->GetMaxStackSize());
-                generatedLoot.LootListId = items.size();
-                generatedLoot.BonusListIDs = ItemBonusMgr::GetBonusListsForItem(generatedLoot.itemid, _itemContext);
-
-                items.push_back(generatedLoot);
-                count -= proto->GetMaxStackSize();
-            }
-            break;
-        }
-        case LootStoreItem::Type::Currency:
+        for (uint32 i = 0; i < stacks && items.size() < MAX_NR_LOOT_ITEMS; ++i)
         {
             LootItem generatedLoot(item);
-            generatedLoot.count = urand(item.mincount, item.maxcount);
+            generatedLoot.context = _itemContext;
+            generatedLoot.count = std::min(count, proto->GetMaxStackSize());
             generatedLoot.LootListId = items.size();
+            generatedLoot.BonusListIDs = ItemBonusMgr::GetBonusListsForItem(generatedLoot.itemid, _itemContext);
+
             items.push_back(generatedLoot);
-            break;
+            count -= proto->GetMaxStackSize();
         }
-        case LootStoreItem::Type::TrackingQuest:
-        {
-            LootItem generatedLoot(item);
-            generatedLoot.count = 1;
-            generatedLoot.LootListId = items.size();
-            items.push_back(generatedLoot);
-            break;
-        }
-        default:
-            break;
+        break;
+    }
+    case LootStoreItem::Type::Currency:
+    {
+        LootItem generatedLoot(item);
+        generatedLoot.count = urand(item.mincount, item.maxcount);
+        generatedLoot.LootListId = items.size();
+        items.push_back(generatedLoot);
+        break;
+    }
+    case LootStoreItem::Type::TrackingQuest:
+    {
+        LootItem generatedLoot(item);
+        generatedLoot.count = 1;
+        generatedLoot.LootListId = items.size();
+        items.push_back(generatedLoot);
+        break;
+    }
+    default:
+        break;
     }
 }
 
@@ -1302,7 +1326,9 @@ bool Loot::hasOverThresholdItem() const
 
 void Loot::BuildLootResponse(WorldPackets::Loot::LootResponse& packet, Player const* viewer) const
 {
-    packet.Coins = gold;
+    // Hyjal: show the coins the viewer actually receives at their gold rate (LootHandler applies GoldFactor on claim)
+    float goldFactor = viewer ? HyjalAccountSettings::GoldFactor(viewer) : 1.0f;
+    packet.Coins = (gold > 0 && goldFactor > 0.0f) ? uint64(gold * goldFactor) : 0;
 
     for (LootItem const& item : items)
     {
@@ -1312,32 +1338,31 @@ void Loot::BuildLootResponse(WorldPackets::Loot::LootResponse& packet, Player co
 
         switch (item.type)
         {
-            case LootItemType::Item:
-            {
-                WorldPackets::Loot::LootItemData& lootItem = packet.Items.emplace_back();
-                lootItem.LootListID = item.LootListId;
-                lootItem.Type = item.type;
-                lootItem.UIType = *uiType;
-                lootItem.Quantity = item.count;
-                lootItem.Loot.Initialize(item);
-                break;
-            }
-            case LootItemType::Currency:
-            {
-                WorldPackets::Loot::LootCurrency& lootCurrency = packet.Currencies.emplace_back();
-                lootCurrency.CurrencyID = item.itemid;
-                lootCurrency.Quantity = item.count;
-                lootCurrency.LootListID = item.LootListId;
-                lootCurrency.UIType = *uiType;
-
-                // fake visible quantity for SPELL_AURA_MOD_CURRENCY_CATEGORY_GAIN_PCT - handled in Player::ModifyCurrency
-                lootCurrency.Quantity = float(lootCurrency.Quantity) * viewer->GetTotalAuraMultiplierByMiscValue(SPELL_AURA_MOD_CURRENCY_CATEGORY_GAIN_PCT, sCurrencyTypesStore.AssertEntry(item.itemid)->CategoryID);
-                break;
-            }
-            default:
-                break;
+        case LootItemType::Item:
+        {
+            WorldPackets::Loot::LootItemData& lootItem = packet.Items.emplace_back();
+            lootItem.LootListID = item.LootListId;
+            lootItem.Type = item.type;
+            lootItem.UIType = *uiType;
+            lootItem.Quantity = item.count;
+            lootItem.Loot.Initialize(item);
+            break;
         }
+        case LootItemType::Currency:
+        {
+            WorldPackets::Loot::LootCurrency& lootCurrency = packet.Currencies.emplace_back();
+            lootCurrency.CurrencyID = item.itemid;
+            lootCurrency.Quantity = item.count;
+            lootCurrency.LootListID = item.LootListId;
+            lootCurrency.UIType = *uiType;
 
+            // fake visible quantity for SPELL_AURA_MOD_CURRENCY_CATEGORY_GAIN_PCT - handled in Player::ModifyCurrency
+            lootCurrency.Quantity = float(lootCurrency.Quantity) * viewer->GetTotalAuraMultiplierByMiscValue(SPELL_AURA_MOD_CURRENCY_CATEGORY_GAIN_PCT, sCurrencyTypesStore.AssertEntry(item.itemid)->CategoryID);
+            break;
+        }
+        default:
+            break;
+        }
     }
 }
 
