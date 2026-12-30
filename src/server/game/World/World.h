@@ -228,6 +228,8 @@ enum WorldBoolConfigs : uint32
     CONFIG_CLASSIC_PET_GEAR_SCALING,
     CONFIG_TRANSMOG_IGNORE_LEVEL_REQUIREMENT,
     CONFIG_CLASSIC_FOREVER_RAGE,
+    CONFIG_PATHFINDING_LOW_WALL_CHECK,
+    CONFIG_CREATURE_WOUNDED_SLOWDOWN,
     BOOL_CONFIG_VALUE_COUNT
 };
 
@@ -276,7 +278,7 @@ enum WorldFloatConfigs : uint32
     CONFIG_CLASSIC_PET_SCALING_DEMON_SPELL_AP,
     CONFIG_CLASSIC_PET_SCALING_DEMON_SPELL_DAMAGE,
     CONFIG_CLASSIC_PET_SCALING_DEMON_INT,
-    CONFIG_CLASSIC_PET_SCALING_DEMON_REGEN,
+    CONFIG_CLASSIC_PET_SCALING_DEMON_ARMOR,
     CONFIG_CLASSIC_PET_SCALING_DEMON_HEALING,
     CONFIG_CLASSIC_FOREVER_RAGE_ONE_HAND,
     CONFIG_CLASSIC_FOREVER_RAGE_TWO_HAND,
@@ -495,6 +497,7 @@ enum WorldIntConfigs : uint32
     CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_FROM_LEVEL,
     CONFIG_CLASSIC_CREATURE_HEALTH_RAISE_AT_60_PCT,
     CONFIG_CLASSIC_ENEMY_DAMAGE_OUTDOOR_PCT,
+    CONFIG_CLASSIC_ENEMY_DAMAGE_ALTERAC_VALLEY_PCT,
     CONFIG_CLASSIC_ENEMY_DAMAGE_HIGH_DUNGEON_PCT,
     CONFIG_FOREVER_DAY_CYCLE_SPEED,
     INT_CONFIG_VALUE_COUNT
@@ -576,6 +579,7 @@ enum Rates : uint32
     RATE_CREATURE_SPELLDAMAGE_TRIVIAL,
     RATE_CREATURE_SPELLDAMAGE_MINUSMOB,
     RATE_CREATURE_AGGRO,
+    RATE_CREATURE_EVADE_SPEED,
     RATE_REST_INGAME,
     RATE_REST_OFFLINE_IN_TAVERN_OR_CITY,
     RATE_REST_OFFLINE_IN_WILDERNESS,
@@ -715,6 +719,9 @@ class TC_GAME_API World
         /// Next daily quests and random bg reset time
         time_t GetNextDailyQuestsResetTime() const { return m_NextDailyQuestReset; }
         time_t GetNextWeeklyQuestsResetTime() const { return m_NextWeeklyQuestReset; }
+
+        /// Week of the PvP season (1 until the first weekly reset after its start, 0 before it), nothing if the season weeks are off
+        Optional<uint32> GetPvPSeasonWeek() const;
         time_t GetNextRandomBGResetTime() const { return m_NextRandomBGReset; }
 
         /// Get the maximum skill level a player can reach
@@ -876,6 +883,7 @@ class TC_GAME_API World
         // callback for UpdateRealmCharacters
         void _UpdateRealmCharCount(PreparedQueryResult resultCharCount);
 
+        void LoadPvPSeasonStart();
         void InitQuestResetTimes();
         void CheckScheduledResetTimes();
         void InitCurrencyResetTime();
@@ -941,6 +949,7 @@ class TC_GAME_API World
         time_t m_NextDailyQuestReset;
         time_t m_NextWeeklyQuestReset;
         time_t m_NextMonthlyQuestReset;
+        std::atomic<time_t> _pvpSeasonStart = 0;            // Classic.PvPRank.SeasonStart, 0 = off
         time_t m_NextRandomBGReset;
         time_t m_NextCalendarOldEventsDeletionTime;
         time_t m_NextGuildReset;

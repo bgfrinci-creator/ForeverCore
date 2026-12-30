@@ -20,6 +20,7 @@
 #include "BattlefieldMgr.h"
 #include "BattlegroundMgr.h"
 #include "Chat.h"
+#include "ClassicRankAura.h"
 #include "ClassicVanillaAoe.h"
 #include "DB2HotfixGenerator.h"
 #include "DB2Stores.h"
@@ -908,6 +909,61 @@ void SpellMgr::LoadSpellRanks()
     TC_LOG_INFO("server.loading", ">> Loaded {} spell rank records in {} ms", uint32(mSpellChains.size()), GetMSTimeDiffToNow(oldMSTime));
 }
 
+SpellInfo const* SpellMgr::GetClassicBuffPrevRank(uint32 spellId) const
+{
+    return Trinity::Containers::MapGetValuePtr(mClassicBuffPrevRank, spellId);
+}
+
+// Classic 1.60: the client data links the ranks of only a part of the class spells (SkillLineAbility.SupercedesSpell). Power Word: Fortitude,
+// Mark of the Wild, Arcane Intellect, the blessings and most other buffs on somebody else have no link, so the choice of a lower rank for a
+// low level target (SpellInfo::GetAuraRankForLevel) had nothing to step down to. Ranks are matched by name, family and effects here.
+void SpellMgr::LoadClassicBuffRanks()
+{
+    uint32 oldMSTime = getMSTime();
+
+    mClassicBuffPrevRank.clear();
+
+    std::map<std::pair<uint32 /*family*/, std::string_view /*name*/>, std::vector<SpellInfo const*>> ranksByName;
+    LocaleConstant locale = sWorld->GetDefaultDbcLocale();
+    for (SkillLineAbilityEntry const* skillAbility : sSkillLineAbilityStore)
+    {
+        SkillLineEntry const* skillLine = sSkillLineStore.LookupEntry(skillAbility->SkillLine);
+        if (!skillLine || skillLine->CategoryID != SKILL_CATEGORY_CLASS)
+            continue;
+
+        SpellInfo const* spellInfo = GetSpellInfo(skillAbility->Spell, DIFFICULTY_NONE);
+        if (!spellInfo || spellInfo->ChainEntry || !spellInfo->SpellLevel || !spellInfo->SpellName || spellInfo->IsPassive() || !spellInfo->IsPositive()
+            || !spellInfo->HasEffect(SPELL_EFFECT_APPLY_AURA))
+            continue;
+
+        std::vector<SpellInfo const*>& ranks = ranksByName[{ spellInfo->SpellFamilyName, (*spellInfo->SpellName)[locale] }];
+        if (std::ranges::find(ranks, spellInfo) == ranks.end())
+            ranks.push_back(spellInfo);
+    }
+
+    for (auto& [_, ranks] : ranksByName)
+    {
+        // highest level first; of two spells of one level the first one (the trained rank, not the copy a talent casts)
+        std::ranges::sort(ranks, [](SpellInfo const* left, SpellInfo const* right)
+        {
+            return left->SpellLevel != right->SpellLevel ? left->SpellLevel > right->SpellLevel : left->Id < right->Id;
+        });
+
+        for (SpellInfo const* rank : ranks)
+        {
+            auto prev = std::ranges::find_if(ranks, [&](SpellInfo const* other)
+            {
+                return other->SpellLevel < rank->SpellLevel && ClassicRankAura::LooksLikeRankPair(rank, other, locale);
+            });
+
+            if (prev != ranks.end())
+                mClassicBuffPrevRank[rank->Id] = *prev;
+        }
+    }
+
+    TC_LOG_INFO("server.loading", ">> Loaded {} lower ranks of class buffs in {} ms", uint32(mClassicBuffPrevRank.size()), GetMSTimeDiffToNow(oldMSTime));
+}
+
 void SpellMgr::LoadSpellRequired()
 {
     uint32 oldMSTime = getMSTime();
@@ -1041,20 +1097,20 @@ void SpellMgr::LoadSpellLearnSpells()
         node.Active      = fields[2].GetBool();
         node.AutoLearned = false;
 
-        SpellInfo const* spellInfo = GetSpellInfo(spell_id, DIFFICULTY_NONE);
-        if (!spellInfo)
+        if (!GetSpellInfo(spell_id, DIFFICULTY_NONE))
         {
             TC_LOG_ERROR("sql.sql", "The spell {} listed in `spell_learn_spell` does not exist.", spell_id);
             continue;
         }
 
-        if (!GetSpellInfo(node.Spell, DIFFICULTY_NONE))
+        SpellInfo const* learnedSpellInfo = GetSpellInfo(node.Spell, DIFFICULTY_NONE);
+        if (!learnedSpellInfo)
         {
             TC_LOG_ERROR("sql.sql", "The spell {} listed in `spell_learn_spell` learning non-existing spell {}.", spell_id, node.Spell);
             continue;
         }
 
-        if (spellInfo->HasAttribute(SPELL_ATTR0_CU_IS_TALENT))
+        if (learnedSpellInfo->HasAttribute(SPELL_ATTR0_CU_IS_TALENT))
         {
             TC_LOG_ERROR("sql.sql", "The spell {} listed in `spell_learn_spell` attempts learning talent spell {}, skipped.", spell_id, node.Spell);
             continue;
@@ -1502,9 +1558,10 @@ void SpellMgr::LoadSpellGroupStackRules()
         }
 
         // Classic 1.60 (WoW Forever): the elixir and scroll stat group (sql 2026_11_28_20, wowsims R-0054) counts each stat once,
-        // the strongest, whatever other effects its auras carry
+        // the strongest, whatever other effects its auras carry. The 2% critical strike of the Mongoose, the Grizzly, the Owl, Sages and the
+        // Whale counts once as well (EV-0185: beside another of them the Grizzly's buff reads "increased by 0%").
         if (group_id == 1400920)
-            auraTypes = { SPELL_AURA_MOD_STAT };
+            auraTypes = { SPELL_AURA_MOD_STAT, SPELL_AURA_MOD_CRIT_PCT };
 
         mSpellSameEffectStack[SpellGroup(group_id)] = auraTypes;
         ++count;
@@ -3452,6 +3509,9 @@ void SpellMgr::LoadSpellInfoCustomAttributes()
             // Garrote the talent never helped: Discord, oniduka, 11-30).
             if (spellInfoMutable->SpellFamilyFlags[0] & 0x204)
                 spellInfoMutable->AttributesCu |= SPELL_ATTR0_CU_REQ_CASTER_BEHIND_TARGET;
+            // Gouge (0x8): the target must be facing the rogue. Live refuses it from behind with SPELL_FAILED_NOT_INFRONT (captures).
+            if (spellInfoMutable->SpellFamilyFlags[0] & 0x8)
+                spellInfoMutable->AttributesCu |= SPELL_ATTR0_CU_REQ_TARGET_FACING_CASTER;
             break;
         case SPELLFAMILY_GENERIC:
             // Stoneclaw Totem effect
@@ -4685,14 +4745,27 @@ void SpellMgr::LoadSpellInfoCorrections()
 
     // Classic 1.60 (WoW Forever): Ice Lance's damage effect carries no spell power coefficient in the client data, so it gained nothing from
     // spell power. Measured 0.11 (wowsims/forever, MIT, docs/evidence EV-0171: a level 60 mage's logs of 20-21 Nov, 28 casts at 0 spell
-    // power and 255 geared casts at 228.5 read 0.108 to 0.115). Ranks 1 to 6; no vanilla row exists for this Forever spell. Credit:
-    // Everlake (buildthehomelab, GPL-3) found it first.
-    ApplySpellFix({ 400640, 1240044, 1240045, 1240046, 1240047, 1312002 }, [](SpellInfo* spellInfo)
+    // power and 255 geared casts at 228.5 read 0.108 to 0.115), later 0.095 for rank 1 (1312002) and 0.113 for rank 2 (400640), EV-0237;
+    // ranks 3 to 5 take rank 6's 0.115. No vanilla row exists for this Forever spell. Credit: Everlake (buildthehomelab, GPL-3) found it
+    // first.
+    ApplySpellFix({ 1312002 }, [](SpellInfo* spellInfo)
     {
-        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
-        {
-            spellEffectInfo->BonusCoefficient = 0.11f;
-        });
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo) { spellEffectInfo->BonusCoefficient = 0.095f; });
+    });
+    ApplySpellFix({ 400640 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo) { spellEffectInfo->BonusCoefficient = 0.113f; });
+    });
+    ApplySpellFix({ 1240044, 1240045, 1240046, 1240047 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo) { spellEffectInfo->BonusCoefficient = 0.115f; });
+    });
+
+    // Classic 1.60 Flamestrike's burning ground (the tick of each rank): it burns on when the mage walks out of sight of it. The targets still
+    // need line of sight to the middle of the area (classic_spell_mage_flamestrike_ground)
+    ApplySpellFix({ 1279983, 1279985, 1279987, 1279988, 1279989, 1279990 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesEx2 |= SPELL_ATTR2_IGNORE_LINE_OF_SIGHT;
     });
 
     // Classic 1.60 Eskhandar's Rake (proc of Eskhandar's claws): "causes them to bleed", but the client gives it the snare mechanic
@@ -4700,6 +4773,22 @@ void SpellMgr::LoadSpellInfoCorrections()
     ApplySpellFix({ 22639 }, [](SpellInfo* spellInfo)
     {
         spellInfo->AttributesCu |= SPELL_ATTR0_CU_IGNORE_ARMOR;
+    });
+
+    // Classic 1.60 Lightning Mastery (shaman): the client data gives the buff one proc charge, but on live no cast spends it. It lasts its
+    // 15 seconds, with every Lightning Bolt and Chain Lightning in it faster and Chain Lightning off cooldown (wowsims/forever, MIT,
+    // docs/evidence EV-0137: 33 windows of 15 s, up to 9 bolts and 7 Chain Lightnings in one).
+    ApplySpellFix({ 16166 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->ProcCharges = 0;
+        spellInfo->ProcFlags = std::array<int32, 2>{ };
+    });
+
+    // Classic 1.60 Multi-Shot: a 0.5 s cast that ranged haste shortens, though the client row says instant. Every Multi-Shot in live logs has a
+    // cast start, 0.45 s before the shot with a quiver and 0.32 s under Rapid Fire (wowsims/forever, MIT, docs/evidence EV-0069)
+    ApplySpellFix({ 2643 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->CastTimeEntry = sSpellCastTimesStore.LookupEntry(3); // 0.5 s
     });
 
     // Classic 1.60 Demoralizing Roar (every rank): taps its targets to the druid when cast (Blizzard, hotfix of 1 December 2026)
@@ -4715,6 +4804,17 @@ void SpellMgr::LoadSpellInfoCorrections()
     {
         spellInfo->AttributesEx5 |= SPELL_ATTR5_LIMIT_N;
         spellInfo->MaxAffectedTargets = 1;
+    });
+
+    // Nature's Bounty 27784 (Feralheart Raiment 4-piece, Wildheart Raiment): "Restores $o1 energy over $d", but its periodic energize names
+    // mana (misc 0), which live players report as the bonus restoring mana in Cat Form. It restores energy.
+    // Thanks to Codeofthelich (codeofthelich/ForeverCore e417a8d, from Everlake 4edc23d582).
+    ApplySpellFix({ 27784 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            spellEffectInfo->MiscValue = POWER_ENERGY;
+        });
     });
 
     // specific code for cases with no trigger spell provided in field
@@ -5040,6 +5140,36 @@ void SpellMgr::LoadSpellInfoCorrections()
                 return;
             spellEffectInfo->ApplyAuraName = SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE;
             spellEffectInfo->MiscValueB = 1 << STAT_STAMINA;
+        });
+    });
+
+    // Fengus' Ferocity (22817, the Dire Maul tribute buff): attack power, ranged attack power, spell damage, healing. All four
+    // effects are dummy auras in the client data, so the buff gave nothing.
+    ApplySpellFix({ 22817 }, [](SpellInfo* spellInfo)
+    {
+        ApplySpellEffectFix(spellInfo, EFFECT_0, [](SpellEffectInfo* spellEffectInfo)
+        {
+            if (spellEffectInfo->ApplyAuraName == SPELL_AURA_DUMMY)
+                spellEffectInfo->ApplyAuraName = SPELL_AURA_MOD_ATTACK_POWER;
+        });
+        ApplySpellEffectFix(spellInfo, EFFECT_1, [](SpellEffectInfo* spellEffectInfo)
+        {
+            if (spellEffectInfo->ApplyAuraName == SPELL_AURA_DUMMY)
+                spellEffectInfo->ApplyAuraName = SPELL_AURA_MOD_RANGED_ATTACK_POWER;
+        });
+        ApplySpellEffectFix(spellInfo, EFFECT_2, [](SpellEffectInfo* spellEffectInfo)
+        {
+            if (spellEffectInfo->ApplyAuraName != SPELL_AURA_DUMMY)
+                return;
+            spellEffectInfo->ApplyAuraName = SPELL_AURA_MOD_DAMAGE_DONE;
+            spellEffectInfo->MiscValue = SPELL_SCHOOL_MASK_MAGIC;
+        });
+        ApplySpellEffectFix(spellInfo, EFFECT_3, [](SpellEffectInfo* spellEffectInfo)
+        {
+            if (spellEffectInfo->ApplyAuraName != SPELL_AURA_DUMMY)
+                return;
+            spellEffectInfo->ApplyAuraName = SPELL_AURA_MOD_HEALING_DONE;
+            spellEffectInfo->MiscValue = SPELL_SCHOOL_MASK_MAGIC;
         });
     });
 
@@ -6678,6 +6808,12 @@ void SpellMgr::LoadSpellInfoCorrections()
     {
         properties->Title = AsUnderlyingType(SummonTitle::Totem);
     });
+    // Classic 1.60: the demons of Inferno, Ritual of Doom and Bane of Doom. Their spells last 15 sec, but that is how long a demon stays that nobody
+    // controls and that fights nobody (VMaNGOS TEMPSUMMON_TIMED_COMBAT_OR_DEAD_DESPAWN); Inferno's tooltip gives the warlock 5 min of control.
+    summonProperties.ApplyHotfix({ 6632, 6875 }, [](SummonPropertiesEntry* properties)
+    {
+        properties->Flags[0] |= AsUnderlyingType(SummonPropertiesFlags::UseDemonTimeout);
+    });
     summonProperties.ApplyHotfix(647, [](SummonPropertiesEntry* properties) // 52893
     {
         properties->Title = AsUnderlyingType(SummonTitle::Totem);
@@ -6685,6 +6821,16 @@ void SpellMgr::LoadSpellInfoCorrections()
     summonProperties.ApplyHotfix(628, [](SummonPropertiesEntry* properties) // Hungry Plaguehound
     {
         properties->Control = SUMMON_CATEGORY_PET;
+    });
+    // Classic 1.60: the client carries the vanilla SPELL_EFFECT_SUMMON_GUARDIAN (42) as a Summon effect with SummonProperties 5121, which
+    // has no title (Explosive Sheep 4074, Spiked Collar 8176, Compact Harvest Reaper 4078, Mechanical Yeti 19363, Mechanical Greench 26067,
+    // Cinder Elemental 29305, Shahram 16602, Ghost Saber 6084, Cleansed Timberling 5666, Tentacle Call 26391). Untitled, it made a plain
+    // summon with its creature's own faction: a hostile sheep that never followed its owner. As a guardian it takes the owner's faction
+    // and level, follows and fights at the owner's side (VMaNGOS Spell::EffectSummonGuardian). 121 above is the vanilla
+    // SPELL_EFFECT_SUMMON_TOTEM the same way.
+    summonProperties.ApplyHotfix(5121, [](SummonPropertiesEntry* properties)
+    {
+        properties->Title = AsUnderlyingType(SummonTitle::Guardian);
     });
 
     TC_LOG_INFO("server.loading", ">> Loaded SpellInfo corrections in {} ms", GetMSTimeDiffToNow(oldMSTime));
