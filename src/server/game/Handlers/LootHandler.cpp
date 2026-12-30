@@ -174,14 +174,14 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
             {
                 // Hyjal: each looter's own gold rate (account setting on hyjal.gg)
                 uint64 goldShare = uint64(goldPerPlayer * HyjalAccountSettings::GoldFactor(*i));
-                uint64 goldMod = CalculatePct(goldPerPlayer, (*i)->GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_MONEY_GAIN, 1));
+                uint64 goldMod = CalculatePct(goldShare, (*i)->GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_MONEY_GAIN, 1));
 
-                (*i)->ModifyMoney(goldPerPlayer + goldMod);
-                (*i)->UpdateCriteria(CriteriaType::MoneyLootedFromCreatures, goldPerPlayer);
-                sScriptMgr->OnPlayerLootMoney(*i, goldPerPlayer + goldMod);
+                (*i)->ModifyMoney(goldShare + goldMod);
+                (*i)->UpdateCriteria(CriteriaType::MoneyLootedFromCreatures, goldShare);
+                sScriptMgr->OnPlayerLootMoney(*i, goldShare + goldMod);
 
                 WorldPackets::Loot::LootMoneyNotify packet;
-                packet.Money = goldPerPlayer;
+                packet.Money = goldShare;
                 packet.MoneyMod = goldMod;
                 packet.SoleLooter = playersNear.size() <= 1;
                 (*i)->SendDirectMessage(packet.Write());
@@ -190,14 +190,14 @@ void WorldSession::HandleLootMoneyOpcode(WorldPackets::Loot::LootMoney& /*packet
         else
         {
             uint64 goldShare = uint64(loot->gold * HyjalAccountSettings::GoldFactor(player));   // Hyjal: the looter's gold rate
-            uint64 goldMod = CalculatePct(loot->gold, player->GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_MONEY_GAIN, 1));
+            uint64 goldMod = CalculatePct(goldShare, player->GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_MONEY_GAIN, 1));
 
-            player->ModifyMoney(loot->gold + goldMod);
-            player->UpdateCriteria(CriteriaType::MoneyLootedFromCreatures, loot->gold);
-            sScriptMgr->OnPlayerLootMoney(player, loot->gold + goldMod);
+            player->ModifyMoney(goldShare + goldMod);
+            player->UpdateCriteria(CriteriaType::MoneyLootedFromCreatures, goldShare);
+            sScriptMgr->OnPlayerLootMoney(player, goldShare + goldMod);
 
             WorldPackets::Loot::LootMoneyNotify packet;
-            packet.Money = loot->gold;
+            packet.Money = goldShare;
             packet.MoneyMod = goldMod;
             packet.SoleLooter = true; // "You loot..."
             SendPacket(packet.Write());
