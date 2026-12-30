@@ -274,14 +274,18 @@ void LootStore::ReportNonExistingId(uint32 lootId, char const* ownerType, uint32
 // RATE_DROP_ITEMS is no longer used for all types of entries
 namespace
 {
-// Classic 1.60 Legacy perk Bountiful Harvest 1225435: Scarce materials from Mining, Herbalism and Skinning (the Forever uncommon
-// gathering finds) drop more often; set by Loot::FillLoot while it fills gathering / skinning loot for a player with the perk
-thread_local float ClassicScarceMaterialChanceMod = 1.0f;
+    // Classic 1.60 Legacy perk Bountiful Harvest 1225435: Scarce materials from Mining, Herbalism and Skinning (the Forever uncommon
+    // gathering finds) drop more often; set by Loot::FillLoot while it fills gathering / skinning loot for a player with the perk
+    thread_local float ClassicScarceMaterialChanceMod = 1.0f;
 
-bool IsClassicScarceMaterial(uint32 itemId)
-{
-    switch (itemId)
+    // Hyjal game settings (SetHyjalLootMods): per-thread drop rate and gathering amount modifiers
+    thread_local float HyjalLootRateMod = 1.0f;
+    thread_local float HyjalLootAmountMod = 1.0f;
+
+    bool IsClassicScarceMaterial(uint32 itemId)
     {
+        switch (itemId)
+        {
         case 249391:    // Pyrite (ore)
         case 249399:    // Frilled Lichen (herbs)
         case 249424:    // Rosecap (herbs)
@@ -296,13 +300,24 @@ bool IsClassicScarceMaterial(uint32 itemId)
             return true;
         default:
             return false;
+        }
     }
-}
 }
 
 void SetClassicScarceMaterialChanceMod(float mod)
 {
     ClassicScarceMaterialChanceMod = mod;
+}
+
+void SetHyjalLootMods(float rateMod, float amountMod)
+{
+    HyjalLootRateMod = rateMod;
+    HyjalLootAmountMod = amountMod;
+}
+
+float GetHyjalLootAmountMod()
+{
+    return HyjalLootAmountMod;
 }
 
 bool LootStoreItem::Roll(bool rate) const
