@@ -4120,6 +4120,10 @@ void Unit::_AddAura(UnitAura* aura, Unit* caster)
         caster->GetSingleCastAuras().push_front(aura);
 
         uint32 maxOtherAuras = aura->GetSpellInfo()->MaxAffectedTargets - 1;
+        // Classic 1.60 (WoW Forever): 1310728 - Quick Getaway "Increases the maximum number of targets you may have Sapped by $s1"
+        if (aura->GetSpellInfo()->SpellFamilyName == SPELLFAMILY_ROGUE && aura->GetSpellInfo()->SpellFamilyFlags[0] & 0x80)
+            if (AuraEffect const* quickGetaway = caster->GetAuraEffect(1310728, EFFECT_0))
+                maxOtherAuras += std::max(0, quickGetaway->GetAmountAsInt());
         while (aurasSharingLimit.size() > maxOtherAuras)
         {
             aurasSharingLimit.back()->Remove();

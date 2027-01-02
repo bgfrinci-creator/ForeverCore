@@ -6842,6 +6842,20 @@ SpellCastResult Spell::CheckCast(bool strict, int32* param1 /*= nullptr*/, int32
 
                 Creature* creature = m_targets.GetUnitTarget()->ToCreature();
                 Player* skinner = m_caster->ToPlayer();
+
+                // The effect names the skill it gathers with (0 Skinning, 1 Herb Gathering 1235236, 2 Mining 1235230, 3 Engineering 1235244); the corpse
+                // must need the same one, so an engineer cannot skin a wolf and a miner cannot pick a plant
+                uint32 gatheringSkill = SKILL_SKINNING;
+                switch (spellEffectInfo.MiscValue)
+                {
+                    case 1: gatheringSkill = SKILL_HERBALISM; break;
+                    case 2: gatheringSkill = SKILL_MINING; break;
+                    case 3: gatheringSkill = SKILL_ENGINEERING; break;
+                    default: break;
+                }
+                if (uint32(creature->GetCreatureDifficulty()->GetRequiredLootSkill()) != gatheringSkill)
+                    return SPELL_FAILED_TARGET_UNSKINNABLE;
+
                 Loot* loot = creature->GetLootForPlayer(skinner);
                 // Loot only bots may take (a party bot's own quest drop, a world bot's kill it never looted) does not hold up a player's
                 // skinning; once skinned, that loot is gone as with any skinned corpse. A bot skinning still waits for every share.

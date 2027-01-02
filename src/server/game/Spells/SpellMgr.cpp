@@ -4743,6 +4743,13 @@ void SpellMgr::LoadSpellInfoCorrections()
         spellInfo->AttributesCu |= SPELL_ATTR0_CU_IGNORE_ARMOR;
     });
 
+    // Classic 1.60 (WoW Forever): Consecration's hidden mark only says who stands among the first 4 enemies (classic_spell_pal_consecration_mark).
+    // It is no hit of its own: it does not roll to hit and sets nothing off.
+    ApplySpellFix({ 1280353 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesEx3 |= SPELL_ATTR3_ALWAYS_HIT | SPELL_ATTR3_SUPPRESS_CASTER_PROCS | SPELL_ATTR3_SUPPRESS_TARGET_PROCS;
+    });
+
     // Classic 1.60 (WoW Forever): Ice Lance's damage effect carries no spell power coefficient in the client data, so it gained nothing from
     // spell power. Measured 0.11 (wowsims/forever, MIT, docs/evidence EV-0171: a level 60 mage's logs of 20-21 Nov, 28 casts at 0 spell
     // power and 255 geared casts at 228.5 read 0.108 to 0.115), later 0.095 for rank 1 (1312002) and 0.113 for rank 2 (400640), EV-0237;
@@ -4801,6 +4808,14 @@ void SpellMgr::LoadSpellInfoCorrections()
     // one (vanilla: VMaNGOS IsSingleTargetSpell, hunter family flag 0x400). The client data has no single target attribute for it,
     // so a hunter could mark every mob in a pull (Discord RU, 2026-11-23).
     ApplySpellFix({ 1130, 14323, 14324, 14325, 1213268 }, [](SpellInfo* spellInfo)
+    {
+        spellInfo->AttributesEx5 |= SPELL_ATTR5_LIMIT_N;
+        spellInfo->MaxAffectedTargets = 1;
+    });
+
+    // Classic 1.60 (WoW Forever) Sap (every rank): "Only $?s1310728[${2}][${1}] $ltarget:targets; may be sapped at a time." The client data has the
+    // single target attribute for every other spell with such a limit but not for Sap, whose limit Quick Getaway raises (Unit::_AddAura)
+    ApplySpellFix({ 6770, 2070, 11297 }, [](SpellInfo* spellInfo)
     {
         spellInfo->AttributesEx5 |= SPELL_ATTR5_LIMIT_N;
         spellInfo->MaxAffectedTargets = 1;

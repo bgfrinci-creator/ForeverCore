@@ -19,6 +19,7 @@
 
 #include "ScriptMgr.h"
 #include <algorithm>
+#include "ClassicHitPayout.h"
 #include "Player.h"
 #include "Random.h"
 #include "Spell.h"
@@ -83,8 +84,9 @@ class classic_spell_rog_blade_flurry : public AuraScript
             return;
 
         // WoW Forever: the copy is the damage the first target took, with that target's armor taken out and the second target's put in,
-        // and lands about 10% below it for no reason the logs show; it takes no other modifiers again and procs nothing (wowsims/forever,
-        // MIT, docs/evidence EV-0233: 0.897 over 969 target pairs, both directions).
+        // and loses what the first target's level takes off; it takes no other modifiers again and procs nothing (wowsims/forever, MIT,
+        // docs/evidence EV-0355: on raid creatures the whole hit at level 60, 0.913 at 63). In a dungeon that loss starts from the dungeon's
+        // own level, which is not known for each of them: there it is the average of 969 target pairs, 0.897 (EV-0233).
         Unit* rogue = GetTarget();
         SpellInfo const* strike = sSpellMgr->GetSpellInfo(SPELL_ROGUE_BLADE_FLURRY_STRIKE, DIFFICULTY_NONE);
         if (strike && _procTarget->IsAlive())
@@ -92,7 +94,9 @@ class classic_spell_rog_blade_flurry : public AuraScript
             SpellNonMeleeDamage copy(rogue, _procTarget, strike, GetAura()->GetSpellVisual(), SPELL_SCHOOL_MASK_NORMAL, GetAura()->GetCastId());
             float const firstArmor = GetArmorShare(rogue, damageInfo->GetVictim(), damageInfo->GetSpellInfo(), damageInfo->GetAttackType());
             float const secondArmor = GetArmorShare(rogue, _procTarget, damageInfo->GetSpellInfo(), damageInfo->GetAttackType());
-            copy.damage = std::max(uint32(damageInfo->GetDamage() / firstArmor * secondArmor * 0.897f), 1u);
+            Map const* map = rogue->GetMap();
+            float const levelShare = map->IsNonRaidDungeon() ? 0.897f : GetClassicHitPayoutShare(damageInfo->GetVictim());
+            copy.damage = std::max(uint32(damageInfo->GetDamage() / firstArmor * secondArmor * levelShare), 1u);
             rogue->DealSpellDamage(&copy, false);
             rogue->SendSpellNonMeleeDamageLog(&copy);
         }
@@ -108,18 +112,35 @@ class classic_spell_rog_blade_flurry : public AuraScript
     Unit* _procTarget = nullptr;
 };
 
-// 14185 - Preparation: "When activated, this ability immediately finishes the cooldown on your Evasion, Sprint, Vanish, Cold Blood and
-// Premeditation abilities." The client spell is a dummy effect on the rogue; every rank of those abilities is reset.
+// 14185 - Preparation: "When activated, this ability immediately finishes the cooldown on your other Rogue abilities." (1.60.1.71619) The client
+// spell is a dummy effect on the rogue. Every running cooldown of a rogue family spell ends, Shank's too (live since the hotfix of 3 December
+// 2026). Not the racials and the item buff that carry the rogue family in the client data. A Cold Blood whose buff is still up is left alone,
+// as on live (wowsims/forever EV-0346): its cooldown has not started, ResetCooldowns skips it.
 class classic_spell_rog_preparation : public SpellScript
 {
+    static constexpr uint32 SPELL_ROGUE_PREPARATION = 14185;
+    static constexpr uint32 SPELL_RACIAL_SHADOWMELD = 20580;
+    static constexpr uint32 SPELL_RACIAL_EUREKA = 1259812;
+    static constexpr uint32 SPELL_ITEM_REVEALED_FLAW = 28815;
+
     void HandleDummy(SpellEffIndex /*effIndex*/)
     {
-        Unit* rogue = GetCaster();
-        // WoW Forever hotfix of 3 December 2026: Preparation also finishes Shank's cooldown (ranks 1329283 and 1329549).
-        // Seen in Everlake core 0e02f10d (GPL), with thanks.
-        for (uint32 spellId : { 5277u, 2983u, 8696u, 11305u, 1856u, 1857u, 14177u, 14183u, 1329283u, 1329549u })
-            if (rogue->GetSpellHistory()->HasCooldown(spellId))
-                rogue->GetSpellHistory()->ResetCooldown(spellId, true);
+        GetCaster()->GetSpellHistory()->ResetCooldowns([](SpellHistory::CooldownEntry const& cooldown)
+        {
+            switch (cooldown.SpellId)
+            {
+                case SPELL_ROGUE_PREPARATION:
+                case SPELL_RACIAL_SHADOWMELD:
+                case SPELL_RACIAL_EUREKA:
+                case SPELL_ITEM_REVEALED_FLAW:
+                    return false;
+                default:
+                    break;
+            }
+
+            SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(cooldown.SpellId, DIFFICULTY_NONE);
+            return spellInfo && spellInfo->SpellFamilyName == SPELLFAMILY_ROGUE;
+        }, true);
     }
 
     void Register() override
@@ -150,34 +171,41 @@ class classic_spell_rog_relentless_strikes : public AuraScript
         if (!procSpell || eventInfo.GetActionTarget() == GetTarget())
             return false;
 
-        int32 points = procSpell->GetPowerTypeCostAmount(POWER_COMBO_POINTS).value_or(0);
-        if (points <= 0)
-            return false;
-
-        int32 chancePerPoint = VANILLA_CHANCE_PER_COMBO_POINT;
-        if (AuraEffect const* talent = GetEffect(EFFECT_0))
-            if (talent->GetAmountAsInt() > 0)
-                chancePerPoint = talent->GetAmountAsInt();
-
-        return roll_chance(points * chancePerPoint);
+        return Roll(GetEffect(EFFECT_0), procSpell);
     }
 
     void HandleProc(ProcEventInfo& /*eventInfo*/)
     {
         PreventDefaultAction();
-
-        SpellInfo const* effect = sSpellMgr->GetSpellInfo(SPELL_ROGUE_RELENTLESS_STRIKES_EFFECT, DIFFICULTY_NONE);
-        if (effect && !effect->GetEffects().empty())
-        {
-            Unit* rogue = GetTarget();
-            rogue->EnergizeBySpell(rogue, effect, effect->GetEffect(EFFECT_0).CalcValueAsInt(rogue), POWER_ENERGY);
-        }
+        RestoreEnergy(GetTarget());
     }
 
     void Register() override
     {
         DoCheckProc += AuraCheckProcFn(classic_spell_rog_relentless_strikes::CheckProc);
         OnProc += AuraProcFn(classic_spell_rog_relentless_strikes::HandleProc);
+    }
+
+public:
+    // Also for Slice and Dice, which the proc does not hear (classic_spell_rog_slice_and_dice_ruthlessness)
+    static bool Roll(AuraEffect const* talent, Spell const* finisher)
+    {
+        int32 const points = finisher->GetPowerTypeCostAmount(POWER_COMBO_POINTS).value_or(0);
+        if (points <= 0)
+            return false;
+
+        int32 chancePerPoint = VANILLA_CHANCE_PER_COMBO_POINT;
+        if (talent && talent->GetAmountAsInt() > 0)
+            chancePerPoint = talent->GetAmountAsInt();
+
+        return roll_chance(points * chancePerPoint);
+    }
+
+    static void RestoreEnergy(Unit* rogue)
+    {
+        SpellInfo const* effect = sSpellMgr->GetSpellInfo(SPELL_ROGUE_RELENTLESS_STRIKES_EFFECT, DIFFICULTY_NONE);
+        if (effect && !effect->GetEffects().empty())
+            rogue->EnergizeBySpell(rogue, effect, effect->GetEffect(EFFECT_0).CalcValueAsInt(rogue), POWER_ENERGY);
     }
 };
 
@@ -225,7 +253,9 @@ class classic_spell_rog_ruthlessness : public AuraScript
     }
 };
 
-// 5171, 6774 - Slice and Dice with 14156 Ruthlessness: Slice and Dice is a finisher but no melee ability (it deals no damage), so the
+// 5171, 6774 - Slice and Dice with 14156 Ruthlessness and 14179 Relentless Strikes ("Your finishing moves have a $m1% chance per Combo Point
+// to restore $14181s1 Energy"): Slice and Dice is a finisher but no melee ability (it deals no damage), so neither talent's row (melee
+// abilities) hears it and both are rolled here after the cast. Ruthlessness: the
 // Ruthlessness row (melee abilities, finish phase) never heard it and it never rolled for the combo point. After the cast (its combo points
 // are spent in the finish phase before this), the talent's chance adds the point to the rogue's target (wowsims/forever, MIT,
 // sim/rogue/slice_and_dice.go calls the finisher rolls for it; no log reading).
@@ -234,6 +264,7 @@ class classic_spell_rog_ruthlessness : public AuraScript
 class classic_spell_rog_slice_and_dice_ruthlessness : public SpellScript
 {
     static constexpr uint32 SPELL_ROGUE_RUTHLESSNESS = 14156;
+    static constexpr uint32 SPELL_ROGUE_RELENTLESS_STRIKES = 14179;
 
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
@@ -253,6 +284,10 @@ class classic_spell_rog_slice_and_dice_ruthlessness : public SpellScript
     void HandleAfterCast()
     {
         Unit* rogue = GetCaster();
+        if (AuraEffect const* relentless = rogue->GetAuraEffect(SPELL_ROGUE_RELENTLESS_STRIKES, EFFECT_0))
+            if (classic_spell_rog_relentless_strikes::Roll(relentless, GetSpell()))
+                classic_spell_rog_relentless_strikes::RestoreEnergy(rogue);
+
         AuraEffect const* talent = rogue->GetAuraEffect(SPELL_ROGUE_RUTHLESSNESS, EFFECT_0);
         if (!talent || !roll_chance(talent->GetAmountAsInt()))
             return;
@@ -394,10 +429,11 @@ class classic_spell_rog_bleed_attack_power : public AuraScript
 
 // 2098, 6760, 6761, 6762, 8623, 8624, 11299, 11300, 31016 - Eviscerate: patch 1.12 made it grow with attack power. Ported from vMaNGOS
 // (GPL-2.0, scripts/spells/spell_rogue.cpp, RogueEviscerateScript), where attack power * combo points * 3 / 100 is added to the damage.
-// Forever's in-game tests read 4 / 100 a combo point instead (wowsims/forever, MIT, docs/evidence EV-0086, sim/rogue/eviscerate.go).
+// Live logs of Forever read 2.9 / 100 a combo point, raised by the same 11.3% as the base damage in the hotfix of 7 December 2026
+// (wowsims/forever, MIT, docs/evidence EV-0086, sim/rogue/eviscerate.go).
 class classic_spell_rog_eviscerate : public SpellScript
 {
-    static constexpr float EVISCERATE_AP_PER_COMBO_POINT = 0.04f * 1.11f;     // Eviscerate damage +11%, 7 Dec 2026 hotfixes
+    static constexpr float EVISCERATE_AP_PER_COMBO_POINT = 0.029f * 1.113f;
 
     void CalculateDamage(SpellEffectInfo const& /*spellEffectInfo*/, Unit* /*victim*/, int32& /*damage*/, int32& flatMod, float& /*pctMod*/) const
     {
@@ -429,26 +465,17 @@ class classic_spell_rog_instant_poison_attack_power : public SpellScript
     }
 };
 
-// 2818, 2819, 11353, 11354, 25349 - Deadly Poison: Forever adds 0.9% of the rogue's melee attack power over the whole poison, split evenly
-// over its ticks, for every stack (wowsims/forever, MIT, docs/evidence EV-0086, sim/rogue/poisons.go). The amount is read again when a
-// stack is added, so it follows the rogue's attack power then, like the sim (dots do not snapshot, R-0006).
+// 2818, 2819, 11353, 11354, 25349 - Deadly Poison: Forever adds a share of the rogue's melee attack power to every tick, for every stack. Live
+// logs read 0.89% a tick and stack, raised by the same third as the base damage in the hotfix of 7 December 2026 (wowsims/forever, MIT,
+// docs/evidence EV-0086, sim/rogue/poisons.go). The amount is read again when a stack is added, so it follows the rogue's attack power then.
 class classic_spell_rog_deadly_poison_attack_power : public AuraScript
 {
-    static constexpr float DEADLY_POISON_AP_COEFFICIENT = 0.009f * 1.35f;     // Deadly Poison damage +35%, 7 Dec 2026 hotfixes
+    static constexpr float DEADLY_POISON_AP_COEFFICIENT = 0.0089f * 4.0f / 3.0f;
 
-    void CalcAmount(AuraEffect const* aurEff, SpellEffectValue& amount, bool& /*canBeRecalculated*/)
+    void CalcAmount(AuraEffect const* /*aurEff*/, SpellEffectValue& amount, bool& /*canBeRecalculated*/)
     {
-        Unit* rogue = GetCaster();
-        int32 period = aurEff->GetPeriod();
-        int32 duration = GetSpellInfo()->GetDuration();
-        if (!rogue || period <= 0 || duration <= 0)
-            return;
-
-        float ticks = float(duration / period);
-        if (ticks <= 0.0f)
-            return;
-
-        amount += rogue->GetTotalAttackPowerValue(BASE_ATTACK) * DEADLY_POISON_AP_COEFFICIENT / ticks;
+        if (Unit* rogue = GetCaster())
+            amount += rogue->GetTotalAttackPowerValue(BASE_ATTACK) * DEADLY_POISON_AP_COEFFICIENT;
     }
 
     void Register() override
@@ -554,8 +581,10 @@ class classic_spell_rog_death_mark : public AuraScript
         if (!(damageInfo->GetSchoolMask() & SPELL_SCHOOL_MASK_NORMAL) || damageInfo->GetDamage() + damageInfo->GetAbsorb() == 0)
             return false;
 
+        // Nor are the hits of a shaman's Windfury Totem (8516, 10608, 10610): of 28 live marks with such a hit, 18 pay exactly the amount
+        // without it and none the amount with it (EV-0192)
         SpellInfo const* spellInfo = damageInfo->GetSpellInfo();
-        if (spellInfo && spellInfo->Id == GetId())
+        if (spellInfo && (spellInfo->Id == GetId() || spellInfo->Id == 8516 || spellInfo->Id == 10608 || spellInfo->Id == 10610))
             return false;
 
         float rate = STORED_PER_COMBO_POINT * _comboPoints * CoupDeGrace(rogue);

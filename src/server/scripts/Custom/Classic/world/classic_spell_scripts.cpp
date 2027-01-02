@@ -21,6 +21,7 @@
 #include "AreaTrigger.h"
 #include "CellImpl.h"
 #include "ClassicEngineering.h"
+#include "ClassicHitPayout.h"
 #include "ClassicLegacyPerks.h"
 #include "ClassicVanillaAoe.h"
 #include "Creature.h"
@@ -53,6 +54,7 @@
 #include "SpellHistory.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
+#include "SpellPackets.h"
 #include "SpellScript.h"
 #include "TemporarySummon.h"
 #include "ThreatManager.h"
@@ -223,6 +225,69 @@ class classic_spell_dru_not_from_shadowmeld : public SpellScript
     void Register() override
     {
         OnCheckCast += SpellCheckCastFn(classic_spell_dru_not_from_shadowmeld::CheckCast);
+    }
+};
+
+// 20580 - Shadowmeld. Tooltip: "Using this ability in combat discourages enemies from attacking you, but increases the cooldown to 2 min."
+// The client data only has the normal 10 sec. Own sniff of the live realm, build 71619: each of 7 casts in combat came with
+// SMSG_SPELL_COOLDOWN 20580 = 120000, neither of 2 casts out of combat did.
+// The cooldown of this spell waits for the aura to end (cooldown on event), so the 2 min are set after the cast, once the aura put it on
+// hold, and the client is told the rest again when the aura ends: the cooldown event sent there would start its own 10 sec.
+class classic_spell_shadowmeld : public SpellScript
+{
+    static constexpr Milliseconds COMBAT_COOLDOWN = 2min;
+
+    void RememberCombat()
+    {
+        // before the effects: the threat drop can end the combat
+        _inCombat = GetCaster()->IsInCombat();
+    }
+
+    void HandleAfterCast()
+    {
+        Player* player = GetCaster()->ToPlayer();
+        if (!player || !_inCombat || GetSpell()->IsIgnoringCooldowns())
+            return;
+
+        SpellHistory* history = player->GetSpellHistory();
+        history->StartCooldown(GetSpellInfo(), 0, nullptr, false, COMBAT_COOLDOWN);
+
+        // the category too, or the shorter category cooldown started when the aura ends would replace this one
+        SpellHistory::TimePoint const end = time_point_cast<SpellHistory::Duration>(GameTime::GetTime<SpellHistory::Clock>()) + COMBAT_COOLDOWN;
+        history->AddCooldown(GetSpellInfo()->Id, 0, end, GetSpellInfo()->GetCategory(), end);
+    }
+
+    void Register() override
+    {
+        BeforeCast += SpellCastFn(classic_spell_shadowmeld::RememberCombat);
+        AfterCast += SpellCastFn(classic_spell_shadowmeld::HandleAfterCast);
+    }
+
+    bool _inCombat = false;
+};
+
+class classic_spell_shadowmeld_aura : public AuraScript
+{
+    void HandleRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        Player* player = GetTarget()->ToPlayer();
+        if (!player)
+            return;
+
+        Milliseconds const remaining = player->GetSpellHistory()->GetRemainingCooldown(GetSpellInfo());
+        if (remaining <= Milliseconds(GetSpellInfo()->CategoryRecoveryTime))
+            return;
+
+        WorldPackets::Spells::SpellCooldown spellCooldown;
+        spellCooldown.Caster = player->GetGUID();
+        spellCooldown.Flags = SPELL_COOLDOWN_FLAG_NONE;
+        spellCooldown.SpellCooldowns.emplace_back(GetSpellInfo()->Id, uint32(remaining.count()));
+        player->SendDirectMessage(spellCooldown.Write());
+    }
+
+    void Register() override
+    {
+        AfterEffectRemove += AuraEffectRemoveFn(classic_spell_shadowmeld_aura::HandleRemove, EFFECT_0, SPELL_AURA_MOD_STEALTH, AURA_EFFECT_HANDLE_REAL);
     }
 };
 
@@ -1249,8 +1314,9 @@ class classic_spell_legacy_boss_celebration_buff : public AuraScript
 // 16609 Warchief's Blessing, 460939 Might of Stormwind, 22888 Rallying Cry of the Dragonslayer. WoW Forever hotfix of 9 December 2026:
 // "now affect players in all capital cities (Orgrimmar, Undercity, Thunder Bluff, Stormwind, Ironforge, and Darnassus)" and "Warchief's
 // Blessing and Might of Stormwind no longer affect players in Durotar, The Barrens, Elwynn Forest, Westfall, or Redridge Mountains".
-// The client spells hit every ally of the caster within 50000 yards (the whole continent). Now a cast from inside a capital buffs the
-// caster's allies in the capitals of its own continent and, through the other continent's map thread, those in the capitals there; a
+// The client spells hit every ally of the caster within 50000 yards (the whole continent), but the core's area search stops at
+// SIZE_OF_GRIDS (533 yards), so it never leaves the caster's own city. Now a cast from inside a capital buffs the caster's allies in
+// the capitals of its own continent and, through the other continent's map thread, those in the capitals there; a
 // cast from anywhere else (the heralds at the Crossroads and Razor Hill, the Stormwind Criers in Goldshire, Lakeshire, Sentinel Hill)
 // buffs nobody.
 class classic_spell_capital_world_buff : public SpellScript
@@ -1282,13 +1348,39 @@ class classic_spell_capital_world_buff : public SpellScript
         targets.remove_if([](WorldObject const* target) { return !target->IsPlayer() || !IsCapitalZone(target->GetZoneId()); });
     }
 
-    void BuffOtherContinent()
+    void RememberHit()
+    {
+        if (Unit const* target = GetHitUnit())
+            _hitTargets.insert(target->GetGUID());
+    }
+
+    static bool IsAllyInCapital(FactionTemplateEntry const* casterFaction, Player const* player)
+    {
+        if (!player->IsAlive() || !IsCapitalZone(player->GetZoneId()))
+            return false;
+
+        FactionTemplateEntry const* playerFaction = player->GetFactionTemplateEntry();
+        return playerFaction && casterFaction->IsFriendlyTo(playerFaction);
+    }
+
+    void BuffCapitals()
     {
         // only the announcer's cast (Thrall, Mattingly, Saurfang, Afrasiabi...), not the Rallying Call traps (179557, 179560) that
         // recast it on everyone walking by while they stand
-        WorldObject const* caster = GetCaster();
+        Unit* caster = GetCaster();
         if (!caster->IsCreature() || !IsCapitalZone(caster->GetZoneId()))
             return;
+
+        FactionTemplateEntry const* casterFaction = caster->GetFactionTemplateEntry();
+        if (!casterFaction)
+            return;
+
+        // own continent: everyone the area search did not reach (Ironforge from Stormwind, Thunder Bluff from Orgrimmar)
+        caster->GetMap()->DoOnPlayers([&](Player* player)
+        {
+            if (!_hitTargets.contains(player->GetGUID()) && IsAllyInCapital(casterFaction, player))
+                caster->AddAura(GetSpellInfo()->Id, player);
+        });
 
         uint32 otherMapId;
         switch (caster->GetMapId())
@@ -1299,8 +1391,7 @@ class classic_spell_capital_world_buff : public SpellScript
         }
 
         Map* otherMap = sMapMgr->FindMap(otherMapId, 0);
-        FactionTemplateEntry const* casterFaction = caster->GetFactionTemplateEntry();
-        if (!otherMap || !casterFaction)
+        if (!otherMap)
             return;
 
         // runs on the other map's own thread (Map::DelayedUpdate)
@@ -1308,12 +1399,8 @@ class classic_spell_capital_world_buff : public SpellScript
         {
             map->DoOnPlayers([&](Player* player)
             {
-                if (!player->IsAlive() || !IsCapitalZone(player->GetZoneId()))
-                    return;
-                FactionTemplateEntry const* playerFaction = player->GetFactionTemplateEntry();
-                if (!playerFaction || !casterFaction->IsFriendlyTo(playerFaction))
-                    return;
-                player->AddAura(spellId, player);
+                if (IsAllyInCapital(casterFaction, player))
+                    player->AddAura(spellId, player);
             });
         });
     }
@@ -1321,8 +1408,11 @@ class classic_spell_capital_world_buff : public SpellScript
     void Register() override
     {
         OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(classic_spell_capital_world_buff::FilterTargets, EFFECT_ALL, TARGET_UNIT_SRC_AREA_ALLY);
-        AfterCast += SpellCastFn(classic_spell_capital_world_buff::BuffOtherContinent);
+        AfterHit += SpellHitFn(classic_spell_capital_world_buff::RememberHit);
+        AfterCast += SpellCastFn(classic_spell_capital_world_buff::BuffCapitals);
     }
+
+    GuidUnorderedSet _hitTargets;
 };
 
 // 1225469 - Dedicated Study (Legacy, Professions tree 1187), a castable spell: "Increases your skill by 1 in your lowest tradeskill among
@@ -1492,7 +1582,8 @@ class classic_spell_pal_seal_of_fury_damage : public SpellScript
             if (Aura const* seal = paladin->GetAura(sealId))
             {
                 // effect 1 is a plain value (Effect 0), not an aura effect
-                int32 absorb = CalculatePct(GetHitDamage(), seal->GetSpellInfo()->GetEffect(EFFECT_1).CalcValue(paladin));
+                int32 absorb = CalculatePct(GetHitDamage(), seal->GetSpellInfo()->GetEffect(EFFECT_1).CalcValue(paladin))
+                    * GetClassicHitPayoutShare(GetHitUnit());
                 if (absorb > 0)
                     paladin->CastSpell(paladin, SPELL_LIGHTS_FURY, CastSpellExtraArgs(TRIGGERED_FULL_MASK).AddSpellBP0(absorb));
                 break;
@@ -1768,8 +1859,13 @@ class classic_spell_pal_judgement_of_fury : public SpellScript
 // rank's Consecration damage (1280345-1280349) at the consecrated spot, hitting the enemies standing in it.
 // Forever.VanillaAoE = 1: each tick does the vanilla damage instead (ClassicVanillaAoe.h): effect 0 for 0, effect 1 (the one with
 // the spell power) for the vanilla tick, on every enemy in it.
+// WoW Forever marks "the first 4 enemies" in it with the hidden debuff 1280353, which carries Consecrated Ground's bonus: on live it lands
+// with the cast and drops 0.6 sec after the last tick (wowsims/forever, MIT, docs/evidence EV-0015). Cast here with the Consecration and
+// before every tick, for the time to the next tick and that 0.6 sec. An enemy who leaves so frees its place (INFERRED).
 class classic_spell_pal_consecration : public AuraScript
 {
+    static constexpr uint32 SPELL_CONSECRATION_MARK = 1280353;
+
     static uint32 TickSpell(uint32 spellId)
     {
         return ClassicVanillaAoe::ConsecrationTickSpell(spellId);
@@ -1777,18 +1873,26 @@ class classic_spell_pal_consecration : public AuraScript
 
     bool Validate(SpellInfo const* spellInfo) override
     {
-        return TickSpell(spellInfo->Id) && ValidateSpellInfo({ TickSpell(spellInfo->Id) });
+        return TickSpell(spellInfo->Id) && ValidateSpellInfo({ TickSpell(spellInfo->Id), SPELL_CONSECRATION_MARK });
     }
 
-    void HandleApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    void Mark(AuraEffect const* aurEff, int32 untilNextTick)
+    {
+        GetUnitOwner()->CastSpell(_center, SPELL_CONSECRATION_MARK, CastSpellExtraArgs(aurEff)
+            .AddSpellMod(SPELLVALUE_DURATION, untilNextTick + sSpellMgr->AssertSpellInfo(SPELL_CONSECRATION_MARK, DIFFICULTY_NONE)->GetDuration()));
+    }
+
+    void HandleApply(AuraEffect const* aurEff, AuraEffectHandleModes /*mode*/)
     {
         _center = GetUnitOwner()->GetPosition();
+        Mark(aurEff, aurEff->GetPeriod());
     }
 
     void HandleTick(AuraEffect const* aurEff)
     {
         PreventDefaultAction();
         Unit* paladin = GetUnitOwner();
+        Mark(aurEff, aurEff->GetRemainingTicks() ? aurEff->GetPeriod() : 0);
         CastSpellExtraArgs args(aurEff);
         if (sWorld->getBoolConfig(CONFIG_FOREVER_VANILLA_AOE))
         {
@@ -1815,25 +1919,45 @@ class classic_spell_pal_consecration : public AuraScript
 // keeps vanilla (effect 1 is the vanilla tick on every enemy, effect 0 is 0).
 class classic_spell_pal_consecration_tick : public SpellScript
 {
-    static constexpr uint32 FULL_HIT_TARGETS = 4;
+    static constexpr uint32 SPELL_CONSECRATION_MARK = 1280353;
 
     void HandleFullHit(SpellEffIndex effIndex)
     {
         if (sWorld->getBoolConfig(CONFIG_FOREVER_VANILLA_AOE))
             return;
 
-        if (_fullHits < FULL_HIT_TARGETS)
-            ++_fullHits;
-        else
+        // the school damage effect adds its damage at launch: prevented at the hit, the damage was already in
+        if (!GetHitUnit()->HasAura(SPELL_CONSECRATION_MARK, GetCaster()->GetGUID()))
             PreventHitDefaultEffect(effIndex);
     }
 
     void Register() override
     {
-        OnEffectHitTarget += SpellEffectFn(classic_spell_pal_consecration_tick::HandleFullHit, EFFECT_1, SPELL_EFFECT_ANY);
+        OnEffectLaunchTarget += SpellEffectFn(classic_spell_pal_consecration_tick::HandleFullHit, EFFECT_1, SPELL_EFFECT_SCHOOL_DAMAGE);
+    }
+};
+
+// 1280353 - Consecration (the mark): on the first 4 enemies; one who has it keeps his place.
+class classic_spell_pal_consecration_mark : public SpellScript
+{
+    static constexpr size_t MARKED_ENEMIES = 4;
+
+    void FilterTargets(std::list<WorldObject*>& targets)
+    {
+        if (targets.size() <= MARKED_ENEMIES)
+            return;
+
+        ObjectGuid const paladin = GetCaster()->GetGUID();
+        uint32 const mark = GetSpellInfo()->Id;
+        auto const marked = [&](WorldObject* target) { return target->IsUnit() && target->ToUnit()->HasAura(mark, paladin); };
+        targets.sort([&](WorldObject* left, WorldObject* right) { return marked(left) && !marked(right); });
+        targets.resize(MARKED_ENEMIES);
     }
 
-    uint32 _fullHits = 0;
+    void Register() override
+    {
+        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(classic_spell_pal_consecration_mark::FilterTargets, EFFECT_ALL, TARGET_UNIT_DEST_AREA_ENEMY);
+    }
 };
 
 // 15286 - Vampiric Embrace (vanilla, VMaNGOS UnitAuraProcHandler): a debuff on the enemy. Shadow damage the priest deals to it
@@ -2669,7 +2793,7 @@ namespace ClassicGoreDrinker
     }
 }
 
-// 2687 - Bloodrage, 18499 - Berserker Rage, 12328 - Death Wish, 23881, 23892, 23893, 23894 - Bloodthirst: Gore Drinker
+// 2687 - Bloodrage, 18499 - Berserker Rage, 12328 - Death Wish, 1329555 - Reckless Swings, 23881, 23892, 23893, 23894 - Bloodthirst: Gore Drinker
 class classic_spell_warr_gore_drinker : public SpellScript
 {
     bool Validate(SpellInfo const* /*spellInfo*/) override
@@ -4317,6 +4441,7 @@ void AddSC_classic_spell_scripts()
     RegisterSpellScript(classic_spell_item_revelation);
     RegisterSpellScript(classic_spell_warr_gore_drinker);
     RegisterSpellScript(classic_spell_dru_not_from_shadowmeld);
+    RegisterSpellAndAuraScriptPair(classic_spell_shadowmeld, classic_spell_shadowmeld_aura);
     RegisterSpellScript(classic_spell_warr_gore_drinker_enrage);
     RegisterSpellScript(classic_spell_undead_touch_of_the_grave);
     RegisterSpellScript(classic_spell_tauren_cultivation);
@@ -4341,6 +4466,7 @@ void AddSC_classic_spell_scripts()
     RegisterSpellScript(classic_spell_item_natures_bounty);
     RegisterSpellScript(classic_spell_pal_consecration);
     RegisterSpellScript(classic_spell_pal_consecration_tick);
+    RegisterSpellScript(classic_spell_pal_consecration_mark);
     RegisterSpellScript(classic_spell_pal_seal_of_fury);
     RegisterSpellScript(classic_spell_pal_seal_of_fury_damage);
     RegisterSpellScript(classic_spell_pal_unsealed_wrath);

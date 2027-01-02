@@ -25,6 +25,7 @@
 #include "BattlePetMgr.h"
 #include "CellImpl.h"
 #include "CharmInfo.h"
+#include "ClassicHitPayout.h"
 #include "CombatLogPackets.h"
 #include "CombatPackets.h"
 #include "Common.h"
@@ -1370,7 +1371,7 @@ void Spell::EffectHealthLeech()
     damage -= absorb;
 
     // get max possible damage, don't count overkill for heal
-    int32 healthGain = int32(-unitTarget->GetHealthGain(-damage) * healMultiplier);
+    int32 healthGain = int32(-unitTarget->GetHealthGain(-damage) * healMultiplier * GetClassicHitPayoutShare(unitTarget));
 
     if (unitCaster && unitCaster->IsAlive())
     {

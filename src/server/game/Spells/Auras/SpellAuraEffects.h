@@ -64,8 +64,8 @@ class TC_GAME_API AuraEffect
 
         int32 GetPeriodicTimer() const { return _periodicTimer; }
         void SetPeriodicTimer(int32 periodicTimer) { _periodicTimer = periodicTimer; }
-        // re-times a running periodic effect: the time already run towards the next tick keeps its share of the period, the expiry does
-        // not move, and the effect ticks as often as the new period still fits before it (CalculatePeriodic goes back to the normal period)
+        // re-times a running periodic effect: it ticks at the multiples of the new period since it was applied, the expiry does not move, and
+        // it ticks as often as the new period still fits before it (CalculatePeriodic goes back to the normal period)
         void ChangePeriodKeepingExpiry(int32 period);
 
         SpellEffectValue CalculateAmount(Unit* caster);

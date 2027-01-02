@@ -19,6 +19,7 @@
 // no server side behaviour; the scripts below implement the Forever tooltips with the helper spells found in the 1.60 data.
 // Talent rank values come from the trait curves, so every amount is read from the talent aura effect, never hardcoded.
 
+#include "ClassicManaCost.h"
 #include "ScriptMgr.h"
 #include "CellImpl.h"
 #include "Containers.h"
@@ -40,25 +41,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-
-namespace
-{
-// Base mana cost of a spell (flat cost plus the percentage of base mana), before cost modifiers
-int32 GetClassicBaseManaCost(SpellInfo const* spellInfo, Unit const* caster)
-{
-    for (SpellPowerEntry const* power : spellInfo->PowerCosts)
-    {
-        if (!power || power->PowerType != POWER_MANA)
-            continue;
-
-        int32 cost = power->ManaCost;
-        if (power->PowerCostPct > 0.0f)
-            cost += int32(CalculatePct(float(caster->GetCreateMana()), power->PowerCostPct));
-        return cost;
-    }
-    return 0;
-}
-}
 
 /*######
 ## Priest
@@ -241,6 +223,10 @@ class classic_spell_pri_prayer_of_mending : public SpellScript
         SpellEffectInfo const& healEffect = GetEffectInfo();
         int32 heal = healEffect.CalcValueAsInt(caster)
             + int32(caster->SpellBaseHealingBonusDone(GetSpellInfo()->GetSchoolMask()) * healEffect.BonusCoefficient);
+        // Spiritual Healing names the cast spell and not the heal 1313381, which only Twin Disciplines does; on live the heal takes both
+        // (wowsims/forever, MIT, docs/evidence EV-0242)
+        if (Player* modOwner = caster->GetSpellModOwner())
+            modOwner->ApplySpellMod(GetSpellInfo(), SpellModOp::HealingAndDamage, heal);
         int32 charges = GetSpellInfo()->GetEffect(EFFECT_1).CalcValueAsInt(caster);
 
         CastClassicPrayerOfMendingAura(caster, target, GetClassicPrayerOfMendingRank(GetSpellInfo()->Id)->Aura, heal, charges);
@@ -941,7 +927,8 @@ class classic_spell_pal_eye_for_an_eye : public AuraScript
 // 20177 - Reckoning (70532): "Gives you a $m1% chance after Blocking and a ${$m1*2.5}% chance after receiving a non-periodic critical strike
 // to gain an extra attack. Stores up to $1326084u extra attacks." The talent is a dummy aura, so nothing was gained. Behaviour from vMaNGOS
 // (GPL-2.0, Reckoning 20178 extra attacks kept until the next swing): a block or a critical hit taken adds a stack of 1326084 (its stack
-// limit is the store), the next melee swing of the paladin uses them all. The talent's client proc data has a 1.5 sec proc cooldown.
+// limit is the store), the next melee swing of the paladin uses them all. "Cannot occur from Blocks more than once every 1.5 sec": the client's
+// proc cooldown is for the blocks alone, a critical hit taken always has its chance, so the script keeps it instead of the aura.
 class classic_spell_pal_reckoning : public AuraScript
 {
     bool Validate(SpellInfo const* /*spellInfo*/) override
@@ -955,16 +942,20 @@ class classic_spell_pal_reckoning : public AuraScript
             return false;
 
         float chance = 0.0f;
-        if (eventInfo.GetHitMask() & PROC_HIT_BLOCK)
-            chance = float(aurEff->GetAmount());
-        else if (eventInfo.GetHitMask() & PROC_HIT_CRITICAL)
+        if (eventInfo.GetHitMask() & PROC_HIT_CRITICAL)
             chance = float(aurEff->GetAmount()) * 2.5f;
+        else if ((eventInfo.GetHitMask() & PROC_HIT_BLOCK) && GameTime::Now() >= _nextBlockProc)
+            chance = float(aurEff->GetAmount());
 
         return chance > 0.0f && roll_chance(chance);
     }
 
-    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& /*eventInfo*/)
+    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
     {
+        GetAura()->ResetProcCooldown();
+        if (!(eventInfo.GetHitMask() & PROC_HIT_CRITICAL))
+            _nextBlockProc = GameTime::Now() + Milliseconds(GetSpellInfo()->ProcCooldown);
+
         Unit* paladin = GetTarget();
         if (Aura* stored = paladin->GetAura(SPELL_PAL_RECKONING_STORED, paladin->GetGUID()))
         {
@@ -982,6 +973,8 @@ class classic_spell_pal_reckoning : public AuraScript
         DoCheckEffectProc += AuraCheckEffectProcFn(classic_spell_pal_reckoning::CheckProc, EFFECT_0, SPELL_AURA_DUMMY);
         OnEffectProc += AuraEffectProcFn(classic_spell_pal_reckoning::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
     }
+
+    TimePoint _nextBlockProc = TimePoint::min();
 };
 
 // 1326084 - Reckoning (stored extra attacks): the next melee swing of the paladin, whatever its outcome, uses every stack as an extra attack.
@@ -1630,8 +1623,9 @@ class classic_spell_pal_seal_of_command_hit : public SpellScript
 // Shieldsworn (1328544, Forever talent): "Holy Strike now strikes with your shield, triggering your active Holy Shield and Shield
 // Specialization talents without consuming their charges or triggering their cooldowns, and allowing you to Block spells for
 // $1328551d." (its cooldown part is a spell modifier in the client data). With a shield on, a Holy Strike that lands deals the
-// Holy Shield damage of the active Holy Shield as a block would, gives the Shield Specialization mana at its chance, and puts up
-// the spell block 1328551 (SPELL_AURA_ALLOW_BLOCKING_SPELLS). The charges and the proc cooldowns are left alone.
+// Holy Shield damage of the active Holy Shield as a block would and gives the Shield Specialization mana at its chance; every Holy Strike,
+// avoided or not, puts up the spell block 1328551 (SPELL_AURA_ALLOW_BLOCKING_SPELLS): 46 of 46 avoided strikes, with the mana on 0 of 31 and
+// the damage on 0 of 12 (wowsims/forever, MIT, docs/evidence EV-0022). The charges and the proc cooldowns are left alone.
 class classic_spell_pal_holy_strike : public SpellScript
 {
     static constexpr uint32 SPELL_PAL_SHIELDSWORN           = 1328544;
@@ -1655,15 +1649,20 @@ class classic_spell_pal_holy_strike : public SpellScript
             float(spellEffectInfo.CalcValue(caster)), pctMod);
     }
 
+    static bool StrikesWithShield(Player const* paladin)
+    {
+        if (!paladin || !paladin->HasAura(SPELL_PAL_SHIELDSWORN))
+            return false;
+
+        Item const* offhand = paladin->GetUseableItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+        return offhand && !offhand->IsBroken() && offhand->GetTemplate()->GetInventoryType() == INVTYPE_SHIELD;
+    }
+
     void HandleShieldsworn(SpellEffIndex /*effIndex*/)
     {
         Player* paladin = Object::ToPlayer(GetCaster());
         Unit* target = GetHitUnit();
-        if (!paladin || !target || !paladin->HasAura(SPELL_PAL_SHIELDSWORN))
-            return;
-
-        Item const* offhand = paladin->GetUseableItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
-        if (!offhand || offhand->IsBroken() || offhand->GetTemplate()->GetInventoryType() != INVTYPE_SHIELD)
+        if (!target || !StrikesWithShield(paladin))
             return;
 
         // the strike is a spell of its own, 456544, with no base points: the amount is the active Holy Shield rank's block damage. Unlike the
@@ -1684,14 +1683,20 @@ class classic_spell_pal_holy_strike : public SpellScript
             if (AuraEffect const* chance = shieldSpec->GetEffect(EFFECT_1))
                 if (roll_chance(chance->GetAmount()))
                     paladin->CastSpell(paladin, SPELL_PAL_SHIELD_SPEC_MANA, CastSpellExtraArgs(chance));
+    }
 
-        paladin->CastSpell(paladin, SPELL_PAL_SHIELDSWORN_SPELL_BLOCK, CastSpellExtraArgs(TRIGGERED_FULL_MASK).SetTriggeringSpell(GetSpell()));
+    void HandleSpellBlock()
+    {
+        Player* paladin = Object::ToPlayer(GetCaster());
+        if (StrikesWithShield(paladin))
+            paladin->CastSpell(paladin, SPELL_PAL_SHIELDSWORN_SPELL_BLOCK, CastSpellExtraArgs(TRIGGERED_FULL_MASK).SetTriggeringSpell(GetSpell()));
     }
 
     void Register() override
     {
         CalcDamage += SpellCalcDamageFn(classic_spell_pal_holy_strike::HandleCalcDamage);
         OnEffectHitTarget += SpellEffectFn(classic_spell_pal_holy_strike::HandleShieldsworn, EFFECT_1, SPELL_EFFECT_WEAPON_PERCENT_DAMAGE);
+        AfterCast += SpellCastFn(classic_spell_pal_holy_strike::HandleSpellBlock);
     }
 };
 
@@ -1851,10 +1856,24 @@ static int32 GetClassicTalentRank(Player const* player, uint32 spellId)
 // mana. VMaNGOS casts the energize 20272 on the paladin with the mana cost of the spell as the amount; the chance is effect 0 (20% a rank,
 // from the node when the rank curve is missing) and the share effect 2: 70% since the WoW Forever hotfix of 15 Dec 2026 ("Percentage of base
 // mana cost refunded by this talent increased to 70% (was 50%)", rank curve 129557); the whole cost was refunded before.
-// The cost of the heal is read from the cast; the Holy Shock heals are triggered with no cost of their own and give nothing here.
+// The cost is the spell's base cost, whatever the cast took; the Holy Shock heals have none of their own and take the one of the Holy Shock
+// rank that cast them (wowsims/forever, MIT, sim/paladin/talents_holy.go: every heal the talent names refunds from its BaseCost).
 class classic_spell_pal_illumination : public AuraScript
 {
     static constexpr uint32 SPELL_PALADIN_ILLUMINATION_ENERGIZE = 20272;
+
+    static int32 GetBaseCost(Spell const* heal, Unit const* paladin)
+    {
+        SpellInfo const* spellInfo = heal->GetSpellInfo();
+        switch (spellInfo->Id)
+        {
+            case 25914: spellInfo = sSpellMgr->GetSpellInfo(20473, DIFFICULTY_NONE); break; // Holy Shock (Rank 2)
+            case 25913: spellInfo = sSpellMgr->GetSpellInfo(20929, DIFFICULTY_NONE); break; // Holy Shock (Rank 3)
+            case 25903: spellInfo = sSpellMgr->GetSpellInfo(20930, DIFFICULTY_NONE); break; // Holy Shock (Rank 4)
+            default: break;
+        }
+        return spellInfo ? GetClassicBaseManaCost(spellInfo, paladin) : 0;
+    }
 
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
@@ -1865,7 +1884,7 @@ class classic_spell_pal_illumination : public AuraScript
     {
         Spell const* spell = eventInfo.GetProcSpell();
         Player const* paladin = GetTarget()->ToPlayer();
-        if (!spell || !paladin || spell->GetPowerTypeCostAmount(POWER_MANA).value_or(0) <= 0)
+        if (!spell || !paladin || GetBaseCost(spell, paladin) <= 0)
             return false;
 
         AuraEffect const* chance = GetEffect(EFFECT_0);
@@ -1877,7 +1896,7 @@ class classic_spell_pal_illumination : public AuraScript
     {
         PreventDefaultAction();
         AuraEffect const* share = GetEffect(EFFECT_2);
-        int32 const refund = CalculatePct(*eventInfo.GetProcSpell()->GetPowerTypeCostAmount(POWER_MANA),
+        int32 const refund = CalculatePct(GetBaseCost(eventInfo.GetProcSpell(), GetTarget()),
             share && share->GetAmountAsInt() > 0 ? share->GetAmountAsInt() : 70);
         if (refund <= 0)
             return;

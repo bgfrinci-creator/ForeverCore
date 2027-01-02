@@ -45,7 +45,7 @@ int32 PetAI::Permissible(Creature const* creature)
     return PERMIT_BASE_NO;
 }
 
-static constexpr Milliseconds HUNTER_PET_AUTOCAST_STEP = 800ms;
+static constexpr Milliseconds PET_AUTOCAST_STEP = 800ms;
 
 PetAI::PetAI(Creature* creature, uint32 scriptId) : CreatureAI(creature, scriptId), _tracker(TIME_INTERVAL_LOOK), _autocastTracker(0ms)
 {
@@ -106,14 +106,15 @@ void PetAI::UpdateAI(uint32 diff)
     }
 
     // WoW Forever: a tamed pet picks its next autocast every 0.8 sec: with the 1.5 sec global cooldown, 86 to 88 of 100 casts follow the last after
-    // 1.6 sec and the next most after 2.4 (wowsims/forever, MIT, docs/evidence EV-0187). Demons were not measured.
+    // 1.6 sec and the next most after 2.4 (wowsims/forever, MIT, docs/evidence EV-0187). A warlock's demon decides on the same step: the Imp's next
+    // Firebolt waits for the step after its cast ends, 2.43 sec apart for the 2 sec cast (94.7% of 60,712; EV-0187).
     bool autocastStep = true;
-    if (me->IsHunterPet())
+    if (me->IsHunterPet() || (me->IsPet() && me->ToPet()->IsWarlockPet()))
     {
         _autocastTracker.Update(diff);
         autocastStep = _autocastTracker.Passed();
         if (autocastStep)
-            _autocastTracker.Reset(HUNTER_PET_AUTOCAST_STEP);
+            _autocastTracker.Reset(PET_AUTOCAST_STEP);
     }
 
     // Autocast (cast only in combat or persistent spells in any state)

@@ -20,6 +20,7 @@
 // so the scripts read aurEff->GetAmount() and never hardcode rank values. Tooltip formulas quoted below are the raw client Spell.db2 ones.
 
 #include "ScriptMgr.h"
+#include "ClassicHitPayout.h"
 #include "GameTime.h"
 #include "Log.h"
 #include "ObjectAccessor.h"
@@ -375,15 +376,13 @@ using namespace ClassicTalentsWarlockDruid;
 ######*/
 
 // 1454, 1455, 1456, 11687, 11688, 11689 - Life Tap (client: dummy effect, nothing happened)
-// Vanilla (VMaNGOS WarlockLifeTapScript): converts health into the same amount of mana. The health cost is the effect value plus 80% of
-// the warlock's shadow spell damage (VMaNGOS spell_template coefficient 0.8, reduced for ranks learned below level 20); the spell fails
-// when the warlock has no more health than that. 18182 Improved Life Tap: "Increases the amount of Mana awarded by your Life Tap spell
+// "Converts ${$m1+$SPI*1} Health into ${($m1+$SPI*1)*(1+$18182m1/100)} Mana for you. Spirit increases the amount converted." (1.60.1.71619)
+// Live logs agree (wowsims/forever EV-0349, rank 6): 575 health at 151 Spirit, 651 at 227, with 641 spell power. The spell fails when the
+// warlock has no more health than that (VMaNGOS WarlockLifeTapScript). 18182 Improved Life Tap: "Increases the amount of Mana awarded by your Life Tap spell
 // by $s1%". 403816 Metamorphosis (effect 3) adds its own %. 1225214 Demonic Energies (effect 1): "When you gain Mana from Life Tap, your
 // summoned demon gains $m2% of the Mana you gain."
 class classic_talent_warl_life_tap : public SpellScript
 {
-    static constexpr float LIFE_TAP_SPELL_POWER_COEFFICIENT = 0.8f;
-
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
         return ValidateSpellInfo({ SPELL_CWD_LIFE_TAP_ENERGIZE });
@@ -392,15 +391,8 @@ class classic_talent_warl_life_tap : public SpellScript
     int32 CalcHealthCost() const
     {
         Unit* caster = GetCaster();
-        SpellInfo const* spellInfo = GetSpellInfo();
-
-        float coefficient = LIFE_TAP_SPELL_POWER_COEFFICIENT;
-        // vanilla level penalty (Unit::SpellDamageBonusDone ClassicSpellLevelPenalty)
-        if (spellInfo->SpellLevel > 0 && spellInfo->SpellLevel < 20)
-            coefficient *= 1.0f - (20.0f - float(spellInfo->SpellLevel)) * 0.0375f;
-
         double cost = GetEffectInfo(EFFECT_0).CalcValue(caster);
-        cost += caster->SpellBaseDamageBonusDone(spellInfo->GetSchoolMask()) * coefficient;
+        cost += caster->GetStat(STAT_SPIRIT);
         return std::max(int32(cost), 0);
     }
 
@@ -523,25 +515,43 @@ class classic_talent_warl_improved_shadow_bolt : public AuraScript
     }
 };
 
-// 980, 1014, 6217, 11711, 11712, 11713 - Curse of Agony: the damage per tick ramps up in three stages of four ticks, half, full and one and a
-// half of the listed tick (the total over the 12 ticks stays the listed damage). Behaviour from vMaNGOS (GPL-2.0), Aura::HandlePeriodicDamage:
-// fdamage += (-1 + (tick - 1) / 4) * (base / 2). The tick amount itself still comes from the client spell data.
+// 980, 1014, 6217, 11711, 11712, 11713 - Curse of Agony: the damage per tick ramps up in three stages of four ticks. Only the spell's own base
+// damage ramps, half, full and one and a half of it; the bonus from spell power is the same on every tick. Rule from vMaNGOS (GPL-2.0),
+// Aura::HandlePeriodicDamage: fdamage += (-1 + (tick - 1) / 4) * (base / 2). On live (build 71619) the aura of rank 1 is sent with 6 points,
+// then 3, 6 and 9 in the three stages, and with 95 spell power the ticks deal 17, 20 and 23. The stages follow the time since it landed, a third
+// of the duration each, and a tick on a third's end takes the lower stage: Wrack's extra ticks do not hurry them (wowsims/forever, MIT,
+// docs/evidence EV-0085: 1,938 of 1,938 ticks, counting by tick number misses 174).
 class classic_spell_warl_curse_of_agony : public AuraScript
 {
-    static constexpr uint32 TICKS_PER_STAGE = 4;
-
-    void CalculateDamage(AuraEffect const* aurEff, Unit const* /*victim*/, int32& /*damage*/, int32& /*flatMod*/, float& pctMod) const
+    void StoreBaseDamage(AuraEffect const* /*aurEff*/, SpellEffectValue& amount, bool& /*canBeRecalculated*/)
     {
-        // GetTickNumber is already counted for the tick being calculated (first tick = 1)
-        uint32 const tick = std::max<uint32>(aurEff->GetTickNumber(), 1);
-        uint32 const stage = (tick - 1) / TICKS_PER_STAGE;
-        pctMod *= 0.5f + 0.5f * float(std::min<uint32>(stage, 2));
+        _baseDamage = amount;
+    }
+
+    void HandleTickUpdate(AuraEffect* aurEff)
+    {
+        int32 const third = GetMaxDuration() / 3;
+        int32 const period = aurEff->GetPeriod();
+        int32 stage = 0;
+        if (third > 0 && period > 0)
+        {
+            // the update that brings a tick runs a little past it
+            int32 const elapsed = GetMaxDuration() - GetDuration();
+            int32 const tickTime = elapsed - elapsed % period;
+            stage = std::clamp((tickTime - 1) / third, 0, 2);
+        }
+
+        // not marked as fixed: a recast of the curse calculates the base damage again
+        aurEff->ChangeAmount(_baseDamage * float(stage + 1) / 2.0f, false);
     }
 
     void Register() override
     {
-        DoEffectCalcDamageAndHealing += AuraEffectCalcDamageFn(classic_spell_warl_curse_of_agony::CalculateDamage, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(classic_spell_warl_curse_of_agony::StoreBaseDamage, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
+        OnEffectUpdatePeriodic += AuraEffectUpdatePeriodicFn(classic_spell_warl_curse_of_agony::HandleTickUpdate, EFFECT_0, SPELL_AURA_PERIODIC_DAMAGE);
     }
+
+    SpellEffectValue _baseDamage = 0;
 };
 
 // 18094 - Nightfall: "Gives your Corruption, Drain Soul, Drain Life, and Wrack spells a $m1% chance to cause you to enter a Shadow Trance after
@@ -579,11 +589,16 @@ class classic_talent_warl_nightfall : public AuraScript
     }
 };
 
-// 18073 - Pyroclasm: "Gives your Rain of Fire, Hellfire and Soul Fire spells a $s1% chance to stun the target for 3 sec." Effect 0 is a dummy
-// with the chance, effect 1 triggers 18350 (a spell with only a dummy effect that nothing handled), so the stun 18093 was never cast.
+// 18073 - Pyroclasm: "Gives your Soul Fire spell a $s1% chance to Stun the target for $18093d, and your Rain of Fire and Hellfire spells a
+// $s1% chance over their duration to Stun targets they damage for $18093d." (1.60.1.71619) Effect 0 is a dummy with the chance, effect 1 triggers 18350 (a spell with only a dummy effect that nothing handled), so the stun 18093 was never cast.
 // Soul Fire and Hellfire share the warlock family flag 0x40, Rain of Fire is 0x20 (the spell_proc row disables effect 1).
+// Hellfire (15 sec, every sec) and Rain of Fire (8 sec, every 2 sec) roll on every tick, so each tick gets the chance that adds up to $s1%
+// for a target that stands in all of them. How live spreads the chance over the ticks is not known, equal ticks are our reading.
 class classic_talent_warl_pyroclasm : public AuraScript
 {
+    static constexpr float HELLFIRE_TICKS = 15.0f;
+    static constexpr float RAIN_OF_FIRE_TICKS = 4.0f;
+
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
         return ValidateSpellInfo({ SPELL_CWD_PYROCLASM_STUN });
@@ -600,7 +615,15 @@ class classic_talent_warl_pyroclasm : public AuraScript
     {
         PreventDefaultAction();
 
-        if (!roll_chance(float(aurEff->GetAmount())))
+        SpellInfo const* spellInfo = eventInfo.GetSpellInfo();
+        float ticks = 1.0f;
+        if (spellInfo->SpellFamilyFlags[0] & 0x20)
+            ticks = RAIN_OF_FIRE_TICKS;
+        else if (!(spellInfo->SpellFamilyFlags[1] & 0x80))  // Soul Fire
+            ticks = HELLFIRE_TICKS;
+
+        float const chance = std::clamp(float(aurEff->GetAmount()), 0.0f, 100.0f);
+        if (!roll_chance(100.0f * (1.0f - std::pow(1.0f - chance / 100.0f, 1.0f / ticks))))
             return;
 
         GetTarget()->CastSpell(eventInfo.GetActionTarget(), SPELL_CWD_PYROCLASM_STUN, CastSpellExtraArgs(TRIGGERED_FULL_MASK).SetTriggeringAura(aurEff));
@@ -660,7 +683,8 @@ class classic_talent_warl_soul_siphon : public AuraScript
 // 1316697 - Wrack: "Tears the target apart from within for $d, inflicting $s1 Shadow damage every $t sec. While channeling, your Siphon
 // Life, Corruption, and Bane of Agony effects on the target deal their periodic damage $s2% faster." (since the 1.60.1.70888 hotfixes;
 // effect 2 is a dummy aura). While the channel runs, the warlock's running Corruption, Siphon Life and Bane of Agony on the target tick
-// every period / (1 + $s2%), keeping their expiry, so they gain ticks; their normal period comes back when the channel ends. An effect
+// every period / (1 + $s2%), keeping their expiry, so they gain ticks; their normal period comes back when the channel ends. The normal
+// ticks stay where they are, counted from when the effect landed: the channel only adds the half points between them (EV-0085). An effect
 // cast during the channel ends it, so it never starts sped up. Measured the same way by wowsims/forever (MIT), sim/warlock/wrack.go.
 class classic_spell_warl_wrack : public AuraScript
 {
@@ -1080,7 +1104,7 @@ private:
         if (AuraEffect const* bane = havoc->GetAuraEffect(SPELL_CWD_BANE_OF_HAVOC, EFFECT_0, GetTarget()->GetGUID()))
             pct = bane->GetAmountAsInt();
 
-        int32 const damage = CalculatePct(int32(eventInfo.GetDamageInfo()->GetDamage()), pct);
+        int32 const damage = CalculatePct(int32(eventInfo.GetDamageInfo()->GetDamage()), pct) * GetClassicHitPayoutShare(eventInfo.GetActionTarget());
         if (damage <= 0)
             return;
 
@@ -2002,7 +2026,7 @@ class classic_talent_dru_king_of_the_jungle : public SpellScript
     }
 };
 
-// 22568, 22827, 22828, 22829, 31018 - Ferocious Bite: "Finishing move that causes damage per combo point and converts each extra point of
+// 1328618, 22568, 22827, 22828, 22829, 31018 - Ferocious Bite: "Finishing move that causes damage per combo point and converts each extra point of
 // energy into ($f1+$AP/410) additional damage." The client spell has the damage effect (base points per combo point) and a dummy effect 1
 // holding the energy factor in percent (100 / 150 / 200 / 250 / 270); nothing read it, so the extra energy was never converted into damage
 // and stayed in the pool. Added to the damage effect before the damage bonuses: the energy left after the 35 energy cost times the factor,
@@ -2257,7 +2281,7 @@ class classic_spell_dru_frenzied_regeneration : public AuraScript
 // Forever attack power shares of feral abilities whose client rows state none, measured in game (wowsims/forever, MIT, docs/evidence
 // EV-0031, EV-0033, EV-0034, EV-0036; the sim's spell data overrides): Rake 1822, 1823, 1824, 9904 take 6.5% of attack power on the hit
 // and on every tick, Swipe 779, 780, 769, 9754, 9908 3% on each target hit, Pounce Bleed 9007, 9824, 9826 2.5% on every tick. The hit
-// part is added before the damage bonuses; the tick part is fixed when the bleed is applied.
+// part is added before the damage bonuses.
 // Also registered for warrior abilities (Rend, Thunder Clap, Revenge) whose attack power share the client rows leave out.
 class classic_spell_dru_feral_attack_power_hit : public SpellScript
 {
@@ -2279,6 +2303,8 @@ private:
     float _coefficient;
 };
 
+// Every tick takes the attack power of its moment, not the one at the cast: Rake 334 of 337 ticks, Rend 1,159 of 1,176 (wowsims/forever, MIT,
+// docs/evidence EV-0032, EV-0203). The share is kept apart in the amount, so a tick swaps it and keeps the fraction.
 class classic_spell_dru_feral_attack_power_tick : public AuraScript
 {
 public:
@@ -2288,16 +2314,31 @@ private:
     void CalcAmount(AuraEffect const* /*aurEff*/, SpellEffectValue& amount, bool& canBeRecalculated)
     {
         canBeRecalculated = false;
-        if (Unit* druid = GetCaster())
-            amount += druid->GetTotalAttackPowerValue(BASE_ATTACK) * _coefficient;
+        _share = 0.0;
+        if (Unit* caster = GetCaster())
+            _share = caster->GetTotalAttackPowerValue(BASE_ATTACK) * _coefficient;
+        amount += _share;
+    }
+
+    void HandleTickUpdate(AuraEffect* aurEff)
+    {
+        Unit* caster = GetCaster();
+        if (!caster)
+            return;
+
+        SpellEffectValue const share = caster->GetTotalAttackPowerValue(BASE_ATTACK) * _coefficient;
+        aurEff->SetAmount(aurEff->GetAmount() - _share + share);
+        _share = share;
     }
 
     void Register() override
     {
         DoEffectCalcAmount += AuraEffectCalcAmountFn(classic_spell_dru_feral_attack_power_tick::CalcAmount, EFFECT_ALL, SPELL_AURA_PERIODIC_DAMAGE);
+        OnEffectUpdatePeriodic += AuraEffectUpdatePeriodicFn(classic_spell_dru_feral_attack_power_tick::HandleTickUpdate, EFFECT_ALL, SPELL_AURA_PERIODIC_DAMAGE);
     }
 
     float _coefficient;
+    SpellEffectValue _share = 0.0;
 };
 
 // 5229 - Enrage: "reduces base armor by 27% in Bear Form and 16% in Dire Bear Form". Effect 3 is a dummy; Player::UpdateArmor takes the
@@ -2344,7 +2385,8 @@ class classic_spell_dru_faerie_fire_threat : public SpellScript
 
 // 16864 - Omen of Clarity: its row also rolls on damage-free hits (Faerie Fire 23 of 365, Bash 2 of 22; Aura::CalcProcChance), but never on
 // Growl (0 of 150), and the 15 October 2026 development notes take Faerie Fire cast in Cat, Bear or Dire Bear Form off it (wowsims/forever,
-// MIT, docs/evidence EV-0020, sim/druid/omen_of_clarity.go).
+// MIT, docs/evidence EV-0020, sim/druid/omen_of_clarity.go). Helpful spells roll on their cast time too, once a target, in combat only: out of
+// combat Wild Growth gained it on 0 of 17 casts, in combat on 58 of 174 (EV-0020).
 class classic_spell_dru_omen_of_clarity : public AuraScript
 {
     bool CheckProc(ProcEventInfo& eventInfo)
@@ -2352,6 +2394,9 @@ class classic_spell_dru_omen_of_clarity : public AuraScript
         SpellInfo const* spellInfo = eventInfo.GetSpellInfo();
         if (!spellInfo)
             return true;
+
+        if (eventInfo.GetTypeMask() & PROC_FLAG_DEAL_HELPFUL_SPELL && !GetTarget()->IsInCombat())
+            return false;
 
         switch (spellInfo->Id)
         {
@@ -2719,6 +2764,7 @@ struct classic_npc_warl_infernal : public ScriptedAI
     static constexpr uint32 SPELL_INFERNO               = 1122;
     static constexpr uint32 SPELL_SUBJUGATE_INFERNAL    = 20882;
     static constexpr uint32 SPELL_INFERNO_EFFECT        = 22703;
+    static constexpr uint32 SPELL_INFERNO_DAMAGE        = 22699;    // the warlock's own hit
     static constexpr uint32 SPELL_INFERNO_ROOT          = 22707;
 
     explicit classic_npc_warl_infernal(Creature* creature) : ScriptedAI(creature) { }
@@ -2736,6 +2782,10 @@ struct classic_npc_warl_infernal : public ScriptedAI
         warlock->CastSpell(me, SPELL_SUBJUGATE_INFERNAL, true);
         me->CastSpell(me, SPELL_INFERNO_ROOT, true);
         me->CastSpell(me, SPELL_INFERNO_EFFECT, true);
+
+        // "causing $22699s1 Fire damage": the warlock's hit beside the Infernal's own 200, with the warlock's spell power and critical hits
+        // (wowsims/forever, MIT, docs/evidence EV-0353)
+        warlock->CastSpell(me->GetPosition(), SPELL_INFERNO_DAMAGE, true);
     }
 };
 

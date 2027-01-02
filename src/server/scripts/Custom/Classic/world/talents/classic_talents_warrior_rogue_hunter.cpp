@@ -21,6 +21,7 @@
 
 #include "ScriptMgr.h"
 #include "CellImpl.h"
+#include "ClassicHitPayout.h"
 #include "Containers.h"
 #include "Creature.h"
 #include "CreatureAI.h"
@@ -659,6 +660,10 @@ class classic_spell_warr_sweeping_strikes : public AuraScript
                 warrior->CastSpell(other, SPELL_WARRIOR_SWEEPING_STRIKES_NORMALIZED, args);
                 return;
             case SPELL_WARRIOR_EXECUTE_DAMAGE:
+                // a second target that Execute could be used on takes the Execute's own hit, any other the strike (wowsims/forever, MIT,
+                // docs/evidence EV-0213: the copied hit on 51 of 51 at or below 20% health, the strike on 89 of 89 above)
+                if (!other->HealthAbovePct(20))
+                    break;
                 warrior->CastSpell(other, SPELL_WARRIOR_SWEEPING_STRIKES_NORMALIZED, args);
                 return;
             case SPELL_WARRIOR_WHIRLWIND_OFF_HAND:
@@ -674,7 +679,7 @@ class classic_spell_warr_sweeping_strikes : public AuraScript
         if (Unit::IsDamageReducedByArmor(SPELL_SCHOOL_MASK_NORMAL, spellInfo))
             damage *= float(PROBE_DAMAGE) / std::max(Unit::CalcArmorReducedDamage(warrior, damageInfo->GetVictim(), PROBE_DAMAGE, spellInfo, damageInfo->GetAttackType()), 1u);
 
-        args.AddSpellBP0(int32(damage));
+        args.AddSpellBP0(int32(damage * GetClassicHitPayoutShare(damageInfo->GetVictim())));
         warrior->CastSpell(other, SPELL_WARRIOR_SWEEPING_STRIKES_STRIKE, args);
     }
 
@@ -787,7 +792,8 @@ class classic_spell_warr_improved_berserker_rage : public AuraScript
 
 // 23922, 23923, 23924, 23925 - Shield Slam: "Slam the target with your shield, causing damage plus your shield block value and dispelling
 // 1 magic effect. Has a 50% chance of dispelling" (VMaNGOS: the school damage adds the shield block value, the dispel only works half of
-// the time). The client spell has the flat damage only and always dispels.
+// the time). The client spell has the flat damage only and always dispels. WoW Forever adds the block value twice (wowsims/forever, MIT,
+// docs/evidence EV-0004: rank 1, two warriors, block values 27 to 48, no hit of 205 above that ceiling).
 class classic_spell_warr_shield_slam : public SpellScript
 {
     bool Validate(SpellInfo const* spellInfo) override
@@ -804,7 +810,7 @@ class classic_spell_warr_shield_slam : public SpellScript
 
     void HandleDamage(SpellEffIndex /*effIndex*/)
     {
-        SetEffectValue(GetEffectValue() + int32(GetCaster()->GetClassicShieldBlockValue()));
+        SetEffectValue(GetEffectValue() + 2 * int32(GetCaster()->GetClassicShieldBlockValue()));
     }
 
     void Register() override
@@ -814,9 +820,9 @@ class classic_spell_warr_shield_slam : public SpellScript
     }
 };
 
-// 23881, 23892, 23893, 23894 - Bloodthirst: "Instantly attack the target causing damage equal to $s2% of your attack power." The client spell
-// has a school damage effect with the rank's flat points (30 / 37 / 43 / 48, the TBC values: 27 damage a hit against armor, damage_parity
-// 144) and the percent of attack power in a dummy effect (45) that nothing read. The damage is the percent of attack power, with the damage
+// 23881, 23892, 23893, 23894 - Bloodthirst: "Instantly attack the target causing damage equal to $s2% of your Attack Power plus $s1 and
+// increasing your movement speed by $s3% for $d." (1.60.1.71619) The client spell has a school damage effect with the rank's flat points
+// (30 / 37 / 43 / 48) and the percent of attack power in a dummy effect (45) that nothing read. The damage is both together, with the damage
 // bonuses and the armor and crit of a melee special attack applied on top as for any school damage.
 class classic_spell_warr_bloodthirst : public SpellScript
 {
@@ -826,14 +832,14 @@ class classic_spell_warr_bloodthirst : public SpellScript
         return ValidateSpellEffect({ { spellInfo->Id, EFFECT_1 } });
     }
 
-    void CalculateDamage(SpellEffectInfo const& spellEffectInfo, Unit* /*victim*/, int32& damage, int32& flatMod, float& /*pctMod*/) const
+    void CalculateDamage(SpellEffectInfo const& spellEffectInfo, Unit* /*victim*/, int32& /*damage*/, int32& flatMod, float& /*pctMod*/) const
     {
         if (spellEffectInfo.EffectIndex != EFFECT_0)
             return;
 
         Unit* warrior = GetCaster();
         float const percent = float(GetSpellInfo()->GetEffect(EFFECT_1).CalcValue(warrior));
-        flatMod += int32(warrior->GetTotalAttackPowerValue(BASE_ATTACK) * percent / 100.0f) - damage;
+        flatMod += int32(warrior->GetTotalAttackPowerValue(BASE_ATTACK) * percent / 100.0f);
     }
 
     void Register() override
@@ -878,9 +884,11 @@ class classic_spell_warr_victory_rush : public SpellScript
     }
 };
 
-// 1310222 - Spearing Strike (70532): "A brutal attack that deals $s2% weapon damage. Deals an additional ${$s2*$s3}% weapon damage against
-// Giants, Dragonkin, and mounted targets. Mounted targets are dismounted." Effect 2 is the multiplier as a dummy: against those targets the
-// weapon damage is $s2 x (1 + $s3) percent, and a mounted target is dismounted by the hit.
+// 1310222 - Spearing Strike (1.60.1.71619): "A brutal attack that generates ${$s4/10} Rage and deals $s2% weapon damage. Deals an additional
+// ${$s2*$s3}% weapon damage against Giants, Dragonkin, mounted targets, and targets with an active Physical damage Absorb effect. Mounted
+// targets are dismounted." Effect 2 is the multiplier as a dummy: against those targets the weapon damage is $s2 x (1 + $s3) percent, and a
+// mounted target is dismounted by the hit. The absorb case is the live hotfix of 15 December 2026, "e.g. Ice Barrier, Mana Shield, Power
+// Word: Shield, and Templar's Bulwark": a school absorb or a mana shield, whose schools include Physical.
 class classic_spell_warr_spearing_strike : public SpellScript
 {
     bool Validate(SpellInfo const* spellInfo) override
@@ -888,10 +896,20 @@ class classic_spell_warr_spearing_strike : public SpellScript
         return ValidateSpellEffect({ { spellInfo->Id, EFFECT_2 } });
     }
 
+    static bool HasPhysicalAbsorb(Unit const* victim)
+    {
+        for (AuraType absorbType : { SPELL_AURA_SCHOOL_ABSORB, SPELL_AURA_MANA_SHIELD })
+            for (AuraEffect const* absorb : victim->GetAuraEffectsByType(absorbType))
+                if ((absorb->GetMiscValue() & SPELL_SCHOOL_MASK_NORMAL) && absorb->GetAmount() > 0)
+                    return true;
+        return false;
+    }
+
     static bool IsSpearingTarget(Unit const* victim)
     {
         uint32 const creatureType = victim->GetCreatureType();
-        return creatureType == CREATURE_TYPE_GIANT || creatureType == CREATURE_TYPE_DRAGONKIN || victim->IsMounted();
+        return creatureType == CREATURE_TYPE_GIANT || creatureType == CREATURE_TYPE_DRAGONKIN || victim->IsMounted()
+            || HasPhysicalAbsorb(victim);
     }
 
     void CalculateDamage(SpellEffectInfo const& /*spellEffectInfo*/, Unit* victim, int32& /*damage*/, int32& /*flatMod*/, float& pctMod) const
@@ -1520,9 +1538,21 @@ class classic_spell_rog_offhand_poison : public SpellScript
 
 // Mutilate (70532): "Instantly attacks with both weapons ... Damage increased by $m4% against Poisoned targets." The cast spell (399956,
 // 1241582, 1241584, talent 1310707) holds the bonus as a dummy in effect 3 and triggers one strike per weapon; the strikes did the damage
-// without the bonus. Bound to the strikes, which read the bonus of their Mutilate. Poisoned: any poison effect on the target.
+// without the bonus. Bound to the strikes, which read the bonus of their Mutilate. Poisoned: any poison effect on the target at the cast; a
+// poison the strikes themselves put up raises neither (wowsims/forever, MIT, docs/evidence EV-0223), so classic_spell_rog_mutilate looks
+// once and hands the answer to both strikes.
 class classic_spell_rog_mutilate_strike : public SpellScript
 {
+public:
+    static bool IsPoisoned(Unit const* victim)
+    {
+        for (auto const& [spellId, application] : victim->GetAppliedAuras())
+            if (application->GetBase()->GetSpellInfo()->Dispel == DISPEL_POISON)
+                return true;
+        return false;
+    }
+
+private:
     static uint32 GetMutilateSpell(uint32 strikeId)
     {
         switch (strikeId)
@@ -1540,17 +1570,10 @@ class classic_spell_rog_mutilate_strike : public SpellScript
         return ValidateSpellEffect({ { GetMutilateSpell(spellInfo->Id), EFFECT_3 } });
     }
 
-    static bool IsPoisoned(Unit const* victim)
-    {
-        for (auto const& [spellId, application] : victim->GetAppliedAuras())
-            if (application->GetBase()->GetSpellInfo()->Dispel == DISPEL_POISON)
-                return true;
-        return false;
-    }
-
     void CalculateDamage(SpellEffectInfo const& /*spellEffectInfo*/, Unit* victim, int32& /*damage*/, int32& /*flatMod*/, float& pctMod) const
     {
-        if (!victim || !IsPoisoned(victim))
+        bool const* poisoned = std::any_cast<bool>(&GetSpell()->m_customArg);
+        if (!victim || !poisoned || !*poisoned)
             return;
 
         if (SpellInfo const* mutilate = sSpellMgr->GetSpellInfo(GetMutilateSpell(GetSpellInfo()->Id), DIFFICULTY_NONE))
@@ -1561,6 +1584,33 @@ class classic_spell_rog_mutilate_strike : public SpellScript
     {
         CalcDamage += SpellCalcDamageFn(classic_spell_rog_mutilate_strike::CalculateDamage);
     }
+};
+
+// 399956, 1241582, 1241584, 1310707 - Mutilate: both strikes go by the poisons on the target at the cast
+class classic_spell_rog_mutilate : public SpellScript
+{
+    void HandleStrike(SpellEffIndex effIndex)
+    {
+        PreventHitDefaultEffect(effIndex);
+        Unit* target = GetHitUnit();
+        if (!target)
+            return;
+
+        if (!_poisoned)
+            _poisoned = classic_spell_rog_mutilate_strike::IsPoisoned(target);
+
+        GetCaster()->CastSpell(target, GetEffectInfo().TriggerSpell, CastSpellExtraArgs(TRIGGERED_FULL_MASK)
+            .SetTriggeringSpell(GetSpell())
+            .SetCustomArg(*_poisoned));
+    }
+
+    void Register() override
+    {
+        OnEffectLaunchTarget += SpellEffectFn(classic_spell_rog_mutilate::HandleStrike, EFFECT_1, SPELL_EFFECT_TRIGGER_SPELL);
+        OnEffectLaunchTarget += SpellEffectFn(classic_spell_rog_mutilate::HandleStrike, EFFECT_2, SPELL_EFFECT_TRIGGER_SPELL);
+    }
+
+    Optional<bool> _poisoned;
 };
 
 // 14278 - Ghostly Strike (70532): "A strike that deals $s1% ($m4% if a Dagger is equipped in your Main Hand) weapon damage". Effect 0 is the
@@ -1871,7 +1921,7 @@ class classic_spell_hun_lacerating_strikes : public AuraScript
             return;
 
         int32 ticks = std::max(1, bleed->GetMaxDuration() / int32(bleed->GetEffect(EFFECT_0).ApplyAuraPeriod));
-        int32 total = CalculatePct(int32(eventInfo.GetDamageInfo()->GetDamage()), talent->GetAmount());
+        int32 total = CalculatePct(int32(eventInfo.GetDamageInfo()->GetDamage()), talent->GetAmount()) * GetClassicHitPayoutShare(eventInfo.GetActionTarget());
         GetTarget()->CastSpell(eventInfo.GetActionTarget(), SPELL_HUNTER_LACERATING_STRIKES_BLEED, CastSpellExtraArgs(talent)
             .AddSpellBP0(std::max(1, total / ticks)));
     }
@@ -2765,6 +2815,7 @@ void AddSC_classic_talents_warrior_rogue_hunter()
     RegisterSpellScript(classic_spell_rog_offhand_poison);
     RegisterSpellAndAuraScriptPair(classic_spell_rog_redirect, classic_spell_rog_redirect_aura);
     RegisterSpellScript(classic_spell_rog_mutilate_strike);
+    RegisterSpellScript(classic_spell_rog_mutilate);
     RegisterSpellScriptWithArgs(classic_spell_rog_dagger_weapon_percent, "classic_spell_rog_ghostly_strike", EFFECT_0, EFFECT_3);
     RegisterSpellScriptWithArgs(classic_spell_rog_dagger_weapon_percent, "classic_spell_rog_hemorrhage", EFFECT_3, EFFECT_4);
 

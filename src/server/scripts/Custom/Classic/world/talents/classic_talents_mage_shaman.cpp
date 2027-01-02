@@ -22,6 +22,8 @@
 #include "ScriptMgr.h"
 #include "AreaTrigger.h"
 #include "CellImpl.h"
+#include "ClassicHitPayout.h"
+#include "ClassicManaCost.h"
 #include "ClassicRage.h"
 #include "ClassicVanillaAoe.h"
 #include "Creature.h"
@@ -178,7 +180,8 @@ class classic_spell_mage_ignite : public AuraScript
         int32 const period = std::max<int32>(1, dot->GetEffect(EFFECT_0).ApplyAuraPeriod);
         int32 const totalTicks = std::max<int32>(1, dot->GetMaxDuration() / period);
 
-        SpellEffectValue amount = CalculatePct(SpellEffectValue(eventInfo.GetDamageInfo()->GetDamage()), aurEff->GetAmount());
+        SpellEffectValue amount = CalculatePct(SpellEffectValue(eventInfo.GetDamageInfo()->GetDamage()), aurEff->GetAmount())
+            * GetClassicHitPayoutShare(target);
         if (AuraEffect const* existing = target->GetAuraEffect(SPELL_MAGE_IGNITE_DOT, EFFECT_0, mage->GetGUID()))
             amount += existing->GetAmount() * existing->GetRemainingTicks();
 
@@ -400,8 +403,8 @@ class classic_spell_mage_counterspell : public SpellScript
 };
 
 // 400624 - Heating Up: "Non-periodic critical strikes with Fireball, Frostfire Bolt, Fire Blast, and Scorch reduce the cast time
-// of your next Pyroblast cast within 20 sec by 25%, stacking up to 3 times." Adds a stack of 400625 (talent amount = chance);
-// 400625 is used by the next Pyroblast (spell_proc: cast phase, requires its spell mod).
+// of your next Pyroblast cast within 20 sec by 25%, stacking up to 3 times. Fire Blast grants an additional stack every time it deals
+// damage." (1.60.1.71619) So a Fire Blast gives one stack, a critical one two. Adds stacks of 400625 (talent amount = chance); 400625 is used by the next Pyroblast (spell_proc: cast phase, requires its spell mod).
 class classic_spell_mage_heating_up : public AuraScript
 {
     bool Validate(SpellInfo const* /*spellInfo*/) override
@@ -409,15 +412,32 @@ class classic_spell_mage_heating_up : public AuraScript
         return ValidateSpellInfo({ SPELL_MAGE_HEATING_UP_BUFF });
     }
 
-    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& /*eventInfo*/)
+    static bool IsFireBlast(SpellInfo const* spellInfo)
+    {
+        return spellInfo && spellInfo->SpellFamilyName == SPELLFAMILY_MAGE && (spellInfo->SpellFamilyFlags[0] & 0x2);
+    }
+
+    // the spell_proc row lets normal hits through for Fire Blast only
+    bool CheckProc(ProcEventInfo& eventInfo)
+    {
+        return (eventInfo.GetHitMask() & PROC_HIT_CRITICAL) || IsFireBlast(eventInfo.GetSpellInfo());
+    }
+
+    void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
     {
         PreventDefaultAction();
-        if (roll_chance(aurEff->GetAmount()))
+
+        uint32 stacks = (eventInfo.GetHitMask() & PROC_HIT_CRITICAL) && roll_chance(aurEff->GetAmount()) ? 1 : 0;
+        if (IsFireBlast(eventInfo.GetSpellInfo()) && eventInfo.GetDamageInfo() && eventInfo.GetDamageInfo()->GetDamage() > 0)
+            ++stacks;
+
+        for (uint32 i = 0; i < stacks; ++i)
             GetTarget()->CastSpell(GetTarget(), SPELL_MAGE_HEATING_UP_BUFF, CastSpellExtraArgs(aurEff));
     }
 
     void Register() override
     {
+        DoCheckProc += AuraCheckProcFn(classic_spell_mage_heating_up::CheckProc);
         OnEffectProc += AuraEffectProcFn(classic_spell_mage_heating_up::HandleProc, EFFECT_0, SPELL_AURA_DUMMY);
     }
 };
@@ -463,8 +483,9 @@ class classic_spell_mage_cold_snap : public SpellScript
     }
 };
 
-// 400640 - Ice Lance: "Deals Frost damage to an enemy target, three times as much if the target is Frozen." The client spell is a damage
-// effect, a dummy effect with the 300 percent and a second dummy effect; nothing used the 300 percent, so a Frozen target took the base hit.
+// 400640 - Ice Lance: "Deals $s1 Frost damage to an enemy target. Deals $s2% increased damage to Frozen targets." (1.60.1.71619) $s2 is 300, so
+// a Frozen target takes four times the damage: live logs read 171.9 against 696.6 (wowsims/forever EV-0171). The client spell is a damage
+// effect and dummy effects, the first with the 300 percent; nothing used it, so a Frozen target took the base hit.
 // The damage is multiplied (before the critical roll) when the target is Frozen by Frost Nova or another root, or when a charge of Fingers
 // of Frost was on the mage as the cast began (classic_spell_mage_frozen_target spends the charge in OnCast, after BeforeCast).
 class classic_spell_mage_ice_lance : public SpellScript
@@ -483,7 +504,11 @@ class classic_spell_mage_ice_lance : public SpellScript
     {
         Unit* caster = GetCaster();
         if (_fingersOfFrost || GetHitUnit()->HasAuraState(AURA_STATE_FROZEN, GetSpellInfo(), caster))
-            SetHitDamage(CalculatePct(GetHitDamage(), GetEffectInfo(EFFECT_1).CalcValue(caster)));
+        {
+            int32 damage = GetHitDamage();
+            AddPct(damage, GetEffectInfo(EFFECT_1).CalcValue(caster));
+            SetHitDamage(damage);
+        }
 
         // client 70630: a Fingers of Frost empowered Ice Lance can apply Winter's Chill
         if (_fingersOfFrost)
@@ -598,21 +623,21 @@ class classic_spell_mage_magic_absorption : public AuraScript
     }
 };
 
-// 29074 - Master of the Elements: "Your Fire and Frost spell criticals will refund a percent of their base mana cost." The client spell is a
-// dummy aura whose amount (10) is the percent; nothing handled it. The mana the critical spell cost is given back by percent (spell_proc:
-// Fire and Frost, direct damage, critical hit).
+// 29074 - Master of Elements: "Your Fire and Frost critical strikes will refund $s1% of their base mana cost." The client spell is a dummy
+// aura whose amount is the percent; nothing handled it. The share is of the spell's base cost, whatever the cast took, so a critical strike
+// under Clearcasting gives it too (wowsims/forever, MIT, sim/mage/talents_fire.go). spell_proc: Fire and Frost, direct damage, critical hit.
 class classic_spell_mage_master_of_elements : public AuraScript
 {
     bool CheckProc(ProcEventInfo& eventInfo)
     {
         Spell const* spell = eventInfo.GetProcSpell();
-        return spell && spell->GetPowerTypeCostAmount(POWER_MANA).value_or(0) > 0;
+        return spell && GetClassicBaseManaCost(spell->GetSpellInfo(), GetTarget()) > 0;
     }
 
     void HandleProc(AuraEffect const* aurEff, ProcEventInfo& eventInfo)
     {
         PreventDefaultAction();
-        int32 const cost = eventInfo.GetProcSpell()->GetPowerTypeCostAmount(POWER_MANA).value_or(0);
+        int32 const cost = GetClassicBaseManaCost(eventInfo.GetProcSpell()->GetSpellInfo(), GetTarget());
         GetTarget()->EnergizeBySpell(GetTarget(), GetSpellInfo(), CalculatePct(cost, aurEff->GetAmount()), POWER_MANA);
     }
 
@@ -1044,7 +1069,7 @@ class classic_spell_mage_missile_barrage : public AuraScript
     {
         switch (spellInfo->Id)
         {
-            case 1326080: case 1326081: case 1326082:   // Arcane Wrath
+            case 1326079: case 1326080: case 1326081: case 1326082: // Arcane Wrath
             case 401502: case 1237312: case 1237313:    // Frostfire Bolt
                 return true;
             default:
@@ -1357,10 +1382,13 @@ class classic_spell_sha_lightning_overload : public AuraScript
 // your next Lightning Bolt spell by 20%. Stacks up to 5 times. Lasts 30 sec." Effect 1 is the rate per minute (6 to 10 by rank): the
 // tooltip's chance is ${($mws*$s2/60)*100}%, the main hand's speed times the rate, for either hand's hits. It was taken as the chance itself,
 // 10% a hit at rank 5 where a 2.6 speed weapon has 43% on live. Windfury Totem's strike gives no stack (wowsims/forever, MIT, docs/evidence
-// EV-0009). Effect 2 is the stack count that shows "Maelstrom Ready!" (408501) when it is reached. With 1291078 Lightning Bolt hits can also add a stack (its amount =
-// chance). 408505 is used by the next Lightning Bolt, 408501 also by Chain Lightning, Healing Wave and Lesser Healing Wave (spell_proc, EV-0180).
+// EV-0009). Effect 2 is the stack count that shows "Maelstrom Ready!" (408501) when it is reached. Totem of the Maelstrom (1291078): "Your Lightning Bolt ability
+// can now also trigger the Maelstrom Weapon talent, but with a $s1% reduced chance": the rate less that share, on the bolt's own cast time,
+// an instant bolt on 1.5 sec, never on weapon speed (EV-0344: 7,455 stacks on 61,871 bolts). 408505 is used by the next Lightning Bolt, 408501 also by Chain Lightning, Healing Wave and Lesser Healing Wave (spell_proc, EV-0180).
 class classic_spell_sha_maelstrom_weapon : public AuraScript
 {
+    static constexpr uint32 INSTANT_BOLT_CAST_TIME = 1500;
+
     bool Validate(SpellInfo const* /*spellInfo*/) override
     {
         return ValidateSpellInfo({ SPELL_SHAMAN_MAELSTROM_WEAPON_BUFF, SPELL_SHAMAN_MAELSTROM_READY })
@@ -1391,7 +1419,12 @@ class classic_spell_sha_maelstrom_weapon : public AuraScript
         float chance = shaman->GetPPMProcChance(shaman->GetBaseAttackTime(BASE_ATTACK), float(GetAura()->GetEffect(EFFECT_1)->GetAmount()), GetSpellInfo());
         if (!(eventInfo.GetTypeMask() & PROC_FLAG_DEAL_MELEE_SWING) && !(eventInfo.GetTypeMask() & PROC_FLAG_DEAL_MELEE_ABILITY))
             if (AuraEffect const* lightningBolt = shaman->GetAuraEffect(SPELL_SHAMAN_LIGHTNING_BOLT_MAELSTROM, EFFECT_0))
-                chance = float(lightningBolt->GetAmount());
+            {
+                Spell const* bolt = eventInfo.GetProcSpell();
+                uint32 const castTime = bolt && bolt->GetCastTime() > 0 ? bolt->GetCastTime() : INSTANT_BOLT_CAST_TIME;
+                float const rate = CalculatePct(float(GetAura()->GetEffect(EFFECT_1)->GetAmount()), 100.0f - float(lightningBolt->GetAmount()));
+                chance = shaman->GetPPMProcChance(castTime, rate, GetSpellInfo());
+            }
 
         if (!roll_chance(chance))
             return;
